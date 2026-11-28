@@ -64,7 +64,7 @@ def render() -> tuple[str, str]:
         if target == "SPARC":
             resource_files = [("SPARC/Resources/Assets.xcassets", "folder.assetcatalog"), ("SPARC/PrivacyInfo.xcprivacy", "text.xml")]
         elif target == "SPARCTests":
-            resource_files = [("../controller/fixtures/wire-v1.json", "text.json")]
+            resource_files = [("SPARCTests/Fixtures/wire-v1.json", "text.json")]
         for rel, filetype in resource_files:
             ref = add("file:" + rel, "PBXFileReference", f"lastKnownFileType = {filetype}; path = {quote(rel)}; sourceTree = SOURCE_ROOT;")
             refs.append(ref)

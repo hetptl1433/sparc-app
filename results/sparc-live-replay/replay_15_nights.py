@@ -14,7 +14,7 @@ REPO = HERE.parents[1]
 from datetime import datetime, date, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, str(REPO / "controller"))
+import pi_code  # noqa: F401  (the Pi's code, from the sparc-pi checkout)
 from sparc_controller.smart_charging import make_plan
 from sparc_controller.billing import cents, fixed_supply
 from sparc_controller.history import immediate_buckets

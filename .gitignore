@@ -31,4 +31,3 @@ xcuserdata/
 
 # Per-device controller credentials and Wi-Fi secrets
 controller-state/
-controller/.venv/

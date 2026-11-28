@@ -216,7 +216,7 @@ used, and the owner entered the Pi sudo password themselves.
   `Ran 266 tests in 2.375s` / `OK (skipped=8)` (258 passed, 8 skipped).
   Focused Tesla tests returned 19 OK, connections-service tests 22 OK, and
   multi-phone BLE tests 15 OK. All seven requested multi-account tests were
-  observed passing by name; see [Tesla setup](../tesla-charging-setup.md).
+  observed passing by name; see [Tesla setup](https://github.com/hetptl1433/sparc-pi/blob/main/docs/tesla-charging-setup.md).
 - **Test-import failure resolved:** focused discovery without an import path
   returned `_FailedTest` and
   `ModuleNotFoundError: No module named 'sparc_controller'`. Run focused tests
@@ -375,7 +375,8 @@ verification.
 ## Project location
 
 - User's app checkout: `~/Library/Mobile Documents/com~apple~CloudDocs/Documents/project/sparc APP`.
-- Source repository: <https://github.com/hetptl1433/IOS-app>.
+- Source repository: <https://github.com/hetptl1433/sparc-app> (iPhone app and research).
+- Pi repository: <https://github.com/hetptl1433/sparc-pi> (the controller that runs on the Pi).
 - Native app branch: `feat/native-ios-controller`.
 - Xcode project: `ios/SPARC.xcodeproj`, shared scheme **SPARC**, iOS 17+.
 - The sibling `~/Documents/project/sparc` is a different project. Do not overwrite,
@@ -443,7 +444,7 @@ verification.
   ARM runtime, radio, router, or physical-iPhone connection was inspected or
   verified. Debian armhf package availability was checked in official metadata;
   the supplied target-side runtime/test commands still need to be run there.
-  See [exact installation and connection steps](../../controller/README.md).
+  See [exact installation and connection steps](https://github.com/hetptl1433/sparc-pi/blob/main/controller/README.md).
 
 ## Previous verification evidence (October 26)
 
@@ -467,9 +468,9 @@ verification.
   `.xcresult` bundles under `artifacts/ios/` include logs and screenshot
   attachments. Temporary logs alone are not the durable test evidence.
 - **Published revision `8a761326` passed GitHub CI**. The completed
-  [iOS workflow run 40384161469](https://github.com/hetptl1433/IOS-app/actions/runs/40384161469)
+  [iOS workflow run 40384161469](https://github.com/hetptl1433/sparc-app/actions/runs/40384161469)
   passed 48 unit tests plus all 7 UI tests on a regular iPhone, and all 7 UI tests
-  on a small iPhone. The [Python workflow](https://github.com/hetptl1433/IOS-app/actions/workflows/test.yml?query=branch%3Afeat%2Fnative-ios-controller)
+  on a small iPhone. The [Python workflow](https://github.com/hetptl1433/sparc-app/actions/workflows/test.yml?query=branch%3Afeat%2Fnative-ios-controller)
   also passed its Python 3.11, 3.12 and 3.13 matrix, including the research suite,
   native project validation, and all 21 Raspberry Pi companion tests. This is
   completed evidence for that revision; later revisions have their own workflow
@@ -504,12 +505,10 @@ automated checks from the repository root:
 python3 scripts/ios/generate_project.py --check
 python3 scripts/ios/validate_project.py
 python3 -m unittest discover -s tests -v
-python3 -m pip install -r controller/requirements.txt
-python3 -m unittest discover -s controller/tests -v
 bash scripts/ios/test.sh
 SPARC_SIMULATOR_KIND=small SPARC_TEST_SCOPE=ui bash scripts/ios/test.sh
 ```
 
-See [iOS setup](../../ios/README.md), [Pi installation](../../controller/README.md)
-and [protocol details](CONTROLLER_PROTOCOL.md). Preserve the approved Home design,
+The Pi's own tests run in [sparc-pi](https://github.com/hetptl1433/sparc-pi). See [iOS setup](../../ios/README.md),
+[Pi installation](https://github.com/hetptl1433/sparc-pi/blob/main/controller/README.md) and [protocol details](https://github.com/hetptl1433/sparc-pi/blob/main/docs/CONTROLLER_PROTOCOL.md). Preserve the approved Home design,
 the permanent **Charge now** label, and the waiting default when extending it.

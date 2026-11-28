@@ -14,8 +14,8 @@ Use the profile button for Settings and the Raspberry Pi connection flow.
 - [Current status and remaining integration](docs/ios/STATUS.md)
 - [iPhone setup and features](ios/README.md)
 - [QA results, commands and hardware checklist](docs/ios/QA.md)
-- [Raspberry Pi installation](controller/README.md)
-- [Controller protocol](docs/ios/CONTROLLER_PROTOCOL.md)
+- [Raspberry Pi installation](https://github.com/hetptl1433/sparc-pi/blob/main/controller/README.md) (in sparc-pi)
+- [Controller protocol](https://github.com/hetptl1433/sparc-pi/blob/main/docs/CONTROLLER_PROTOCOL.md) (in sparc-pi)
 
 ## Source map
 
@@ -25,7 +25,8 @@ Use the profile button for Settings and the Raspberry Pi connection flow.
 - `ios/SPARC/Sources/Connectivity/`: Bluetooth setup, encrypted LAN requests and
   Keychain pairing.
 - `ios/SPARCTests/` and `ios/SPARCUITests/`: native unit and interface checks.
-- `controller/`: Raspberry Pi companion and its tests.
+- The Raspberry Pi companion and its tests are in [sparc-pi](https://github.com/hetptl1433/sparc-pi). Keep that
+  checkout next to this one (`../sparc-pi`); the research replays import its code.
 - `sparc/` and `tests/`: the existing Python research/planning application.
 
 The native app and setup companion are implemented. Physical radio/router

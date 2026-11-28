@@ -1,6 +1,6 @@
 # SPARC live replay: what the Pi's planner saves on real nights
 
-Seven experiments replay the Raspberry Pi's own charging planner (`make_plan` in
+Seven experiments replay the Raspberry Pi's own charging planner (`make_plan` in sparc-pi's
 `controller/sparc_controller/smart_charging.py`, mode `live`: ComEd day-ahead prices plus live
 5-minute prices, planning on hourly supply plus Time-of-Day delivery) over real ComEd prices.
 
@@ -167,7 +167,9 @@ the app's exact total. The kWh are treated as energy from the wall.
 
 ## Reproduce
 
-Python 3.9 or newer, from the repository root. The Pi code is imported unchanged from `controller/`.
+Python 3.9 or newer, from the repository root. The Pi code is imported unchanged from the
+[sparc-pi](https://github.com/hetptl1433/sparc-pi) checkout next to this one (`../sparc-pi`), or from
+`SPARC_PI_REPO` if it is somewhere else.
 
 ```sh
 python3 results/sparc-live-replay/replay_15_nights.py

@@ -15,7 +15,7 @@ regular-iPhone Simulator run, plus three targeted small-iPhone UI checks. Earlie
 builds also have full small-iPhone and unsigned iPhone Release evidence. Result
 bundles are kept in `artifacts/ios/`; the status
 document identifies the exact runs. Check the branch's
-[GitHub iOS workflow](https://github.com/hetptl1433/IOS-app/actions/workflows/ios.yml?query=branch%3Afeat%2Fnative-ios-controller)
+[GitHub iOS workflow](https://github.com/hetptl1433/sparc-app/actions/workflows/ios.yml?query=branch%3Afeat%2Fnative-ios-controller)
 for remote CI results.
 
 ## Physical iPhone, Bluetooth and virtual car
@@ -66,7 +66,7 @@ configuration; the Raspberry Pi remains the place for charging decisions.
 
 ## Connect a home controller
 
-Install and start the [companion service](../controller/README.md). For the
+Install and start the [companion service](https://github.com/hetptl1433/sparc-pi/blob/main/controller/README.md) from sparc-pi. For the
 Banana Pi Pro with Armbian Minimal / Debian 13, use its LAN-only installation and
 leave the existing Netplan/systemd-networkd connection intact. Connect the phone
 and controller to the same home LAN. On the iPhone, open **Settings → Connect
@@ -93,7 +93,7 @@ cannot establish successful physical Bluetooth or router behavior.
 The setup key is kept in this iPhone's Keychain. Wi-Fi credentials are sent in an
 authenticated encrypted message and are not stored in UserDefaults or printed to
 logs. The controller protocol also encrypts local network messages and rejects
-replays. The [protocol document](../docs/ios/CONTROLLER_PROTOCOL.md) explains the
+replays. The [protocol document](https://github.com/hetptl1433/sparc-pi/blob/main/docs/CONTROLLER_PROTOCOL.md) explains the
 trust boundary and key rotation.
 
 ## Current hardware integration boundary

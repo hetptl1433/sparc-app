@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / "controller"))
+import pi_code  # noqa: F401  (the Pi's code, from the sparc-pi checkout)
 import sparc_controller.research.comed as comed
 
 comed.USER_AGENT = "price-research-script/1.0"

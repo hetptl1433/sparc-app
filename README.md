@@ -16,11 +16,11 @@ It includes the five daily-use tabs, a small current-schedule shortcut,
 today-only and weekly edits, and Raspberry Pi 4 Bluetooth pairing and Wi-Fi setup.
 Demo mode uses labeled sample data; live mode uses only confirmed controller data.
 
-The companion service in [`controller/`](controller/README.md) provisions the Pi
-and stores its schedule locally. Tesla vehicle control is still the next backend
-integration, so the companion reports that capability as unavailable rather than
-pretending to charge a car. See the [iOS QA guide](docs/ios/QA.md) for automated
-checks and the real-device acceptance checklist.
+The Raspberry Pi side lives in its own repository, [sparc-pi](https://github.com/hetptl1433/sparc-pi): the
+controller service that pairs with the iPhone, plans charging around ComEd's prices,
+starts and pauses a connected Tesla, and keeps the charging history. See the
+[iOS QA guide](docs/ios/QA.md) for automated checks and the real-device acceptance
+checklist.
 
 ## Night Shift website
 
@@ -35,8 +35,8 @@ http://127.0.0.1:8765/simulation/charging-history.html while the local app is ru
 ## Start here (on a Mac)
 
 ```sh
-git clone https://github.com/hetptl1433/IOS-app.git
-cd IOS-app
+git clone https://github.com/hetptl1433/sparc-app.git
+cd sparc-app
 ./start.command        # or double-click start.command in Finder
 ```
 

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-sys.path.insert(0, str(REPO / "controller"))
+import pi_code  # noqa: F401  (the Pi's code, from the sparc-pi checkout)
 from sparc_controller.smart_charging import make_plan
 from sparc_controller.billing import cents
 

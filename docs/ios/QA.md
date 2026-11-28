@@ -70,7 +70,7 @@ iPhone, or creates an iPhone SE (3rd generation) for the small-device run. Set
 | Feel | Battery, power and session numbers roll to new values (still with Reduce Motion); a finished charging action gives a success tap, a failed one the error buzz. |
 | UI | All five tabs, six Home states, actions that match the confirmed charging state, matching waiting explanations on Home and Charge, light-bar state, schedule sheet, today/weekly isolation, canceled drafts, saved weekly edits, start/pause/resume, controller setup entry, accessibility text, screenshots. Charge now is an action only while waiting or paused; active charging shows Pause and Manage. End session, Tesla Start/Stop, the Shelly switch, car switching and calendar choices act on the first tap with no second question; only the button that was tapped shows progress. The Tesla screen shows one Start or Stop button that matches the car, and its charge limit goes to the car a moment after the last tap. |
 
-[GitHub Actions for this branch](https://github.com/hetptl1433/IOS-app/actions/workflows/ios.yml?query=branch%3Afeat%2Fnative-ios-controller)
+[GitHub Actions for this branch](https://github.com/hetptl1433/sparc-app/actions/workflows/ios.yml?query=branch%3Afeat%2Fnative-ios-controller)
 is configured to run the unit and UI suite on a regular iPhone simulator, and the
 UI suite on iPhone SE. It saves the Xcode log, `.xcresult`, exported screenshot
 attachments and final simulator screenshot in **sparc-ios-regular-test-results**
