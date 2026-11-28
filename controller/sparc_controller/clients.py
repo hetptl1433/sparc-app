@@ -60,6 +60,14 @@ class ClientRegistry:
             self.clients=candidate
         return client
 
+    def forget(self,client_id):
+        """Take one app off the list. Returns whether it was there."""
+        if client_id not in self.clients: return False
+        candidate={k:v for k,v in self.clients.items() if k!=client_id}
+        self.save(self.path,{'schemaVersion':1,'clients':candidate})
+        self.clients=candidate
+        return True
+
     def summary(self,client=None):
         return {'pairedCount':len(self.clients),'currentClientId':client.get('id') if client else None}
 
@@ -75,5 +83,5 @@ def command_settings(settings,candidate,operation,transport,client,now):
     result['controlState']={'sequence':previous['sequence']+1,'operation':operation,
                             'updatedAt':now.astimezone(timezone.utc).isoformat(),
                             'clientId':client.get('id') if client else None,
-                            'clientName':client.get('name') if client else ('Pi screen' if transport=='display' else 'Paired app')}
+                            'clientName':client.get('name') if client else {'display':'Pi screen','routine':'Nightly routine'}.get(transport,'Paired app')}
     return result

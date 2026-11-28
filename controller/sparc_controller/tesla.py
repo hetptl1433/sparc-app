@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -29,7 +31,17 @@ UTC = timezone.utc
 AUTHORIZE_URL = 'https://auth.tesla.com/oauth2/v3/authorize'
 TOKEN_URL = 'https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token'
 AUDIENCES = ('https://fleet-api.prd.na.vn.cloud.tesla.com','https://fleet-api.prd.eu.vn.cloud.tesla.com')
-SCOPES = ('openid','offline_access','vehicle_device_data','vehicle_charging_cmds')
+REQUIRED_SCOPES = ('openid','offline_access','vehicle_device_data','vehicle_charging_cmds')
+# Also asked for; the owner may leave either out on Tesla's page and SPARC still works without it.
+# vehicle_location tells SPARC whether the car is at home (the position itself never leaves this Pi).
+# vehicle_cmds is the only Tesla permission that covers waking a sleeping car. Tesla groups it with unlock
+# and remote start, but SPARC sends nothing with it except wake_up (see _wake).
+OPTIONAL_SCOPES = ('vehicle_location','vehicle_cmds')
+SCOPES = REQUIRED_SCOPES+OPTIONAL_SCOPES
+# A car within this distance of its saved home counts as at home (GPS in a garage drifts by tens of metres).
+HOME_RADIUS_M = 150
+# Waking: Tesla allows three wake requests a minute, and a car usually comes online within 10 to 30 seconds.
+WAKE_CHECKS, WAKE_INTERVAL = 7, 3
 PROXY_URL = 'https://localhost:4443'
 MAX_BODY = 262144
 VIN = re.compile(r'[A-HJ-NPR-Z0-9]{17}\Z')
@@ -42,6 +54,61 @@ class TeslaError(ValueError):
 
 class TeslaAuthenticationError(TeslaError):
     pass
+
+
+class TeslaAsleep(TeslaError):
+    """Tesla answered that the car is asleep or offline (HTTP 408); the request never reached the car."""
+
+
+def command_problem(name, reading, value=None):
+    """Why a charging command can't work with the car as `reading` shows it, worded for the owner; None if it can.
+
+    Unknown facts never block: a reading without a location (no permission, no home saved, or the car asleep)
+    or without a state leaves the decision to the car."""
+    reading = reading or {}
+    state = reading.get('state')
+    if name in ('charge_start','charge_stop') and reading.get('atHome') is False:
+        return "Your Tesla isn't at home. SPARC only starts and stops charging at home; use the Tesla app while you're away."
+    if name == 'charge_start':
+        if reading.get('pluggedIn') is False or state == 'unplugged':
+            return "Your Tesla isn't plugged in. Plug it in to start charging."
+        if state == 'complete':
+            return 'Your Tesla is already charged to its limit. Raise the charge limit to charge more.'
+        if state == 'charging':
+            return 'Your Tesla is already charging.'
+    if name == 'charge_stop' and state in ('complete','paused','unplugged'):
+        return "Your Tesla isn't charging, so there's nothing to stop."
+    if name == 'set_charge_limit' and value is not None and reading.get('targetPercent') == value:
+        return f'Your Tesla\'s charge limit is already {value}%.'
+    return None
+
+
+def _coordinate(value, limit):
+    if type(value) not in (int,float) or not math.isfinite(value) or not -limit <= value <= limit:
+        return None
+    return float(value)
+
+
+def _distance_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance in metres."""
+    p1,p2 = math.radians(lat1),math.radians(lat2)
+    h = math.sin((p2-p1)/2)**2+math.cos(p1)*math.cos(p2)*math.sin(math.radians(lon2-lon1)/2)**2
+    return 2*6371000*math.asin(min(1.0,math.sqrt(h)))
+
+
+class TeslaUnreachable(TeslaError):
+    """The request never left this Pi, so Tesla did nothing with it: e.g. no internet, or a wrong clock
+    failing the certificate check before anything was sent."""
+
+
+# Failures while connecting, before any request bytes are sent. A reset or timeout later is not on this list:
+# by then Tesla may have acted on the request.
+_NOT_SENT_ERRNOS = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.ECONNREFUSED}
+
+
+def _never_sent(reason):
+    return (isinstance(reason,(socket.gaierror,ssl.SSLCertVerificationError,ConnectionRefusedError))
+            or (isinstance(reason,OSError) and reason.errno in _NOT_SENT_ERRNOS))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -109,7 +176,12 @@ async def https_transport(method, url, headers, data, timeout, context=None):
             status = exc.code
             exc.close()
             return status,b''
-        except (URLError,OSError,ValueError):
+        except URLError as exc:
+            # urllib wraps only connect and send failures in URLError; a failed reply arrives as plain OSError.
+            if _never_sent(exc.reason):
+                raise TeslaUnreachable('Tesla could not be reached. Check the controller\'s internet connection.') from None
+            raise TeslaError('Tesla could not be reached securely.') from None
+        except (OSError,ValueError):
             raise TeslaError('Tesla could not be reached securely.') from None
     return await asyncio.to_thread(execute)
 
@@ -147,7 +219,9 @@ class TeslaAdapter:
         self.state_dir = Path(state_dir)
         self.config_path = self.state_dir/'tesla-client.json'
         self.tokens_path = self.state_dir/'tesla-tokens.json'
+        self.home_path = self.state_dir/'tesla-home.json'
         self._save = save or _default_save
+        self._sleep = asyncio.sleep
         self._clock = clock or (lambda:datetime.now(UTC))
         self._transport = transport or https_transport
         self._lock = asyncio.Lock()
@@ -165,8 +239,18 @@ class TeslaAdapter:
         self._fleet_checked_at = None
         self._error = None
         self._charge_state = None
+        # vehicle id -> {carType, exteriorColor, wheelType, trimBadging} from the car's last data read
+        self._looks = {}
+        # vehicle id -> {latitude, longitude, setAt}: where the owner said the car lives. Kept on this Pi only.
+        self._homes = {}
+        # The car's position from the latest read, in memory only, so "this is home" can use it.
+        self._last_location = None
         try:
             self._config = self._load_config()
+        except (TeslaError,OSError,ValueError,TypeError,KeyError):
+            self._error = 'Tesla private setup needs review.'
+        try:
+            self._homes = self._load_homes()
         except (TeslaError,OSError,ValueError,TypeError,KeyError):
             self._error = 'Tesla private setup needs review.'
         self._load_accounts()
@@ -261,6 +345,32 @@ class TeslaAdapter:
         except (ValueError,KeyError,TypeError,AttributeError):
             raise TeslaError('Tesla private client configuration is invalid.') from None
 
+    def _load_homes(self):
+        value = _read_private(self.home_path)
+        homes = value.get('homes',{}) if value else {}
+        if not isinstance(homes,dict) or len(homes) > 100:
+            raise ValueError()
+        clean = {}
+        for ident,home in homes.items():
+            if (not isinstance(ident,str) or not re.fullmatch(r'[0-9]{1,32}',ident) or not isinstance(home,dict)
+                    or _coordinate(home.get('latitude'),90) is None or _coordinate(home.get('longitude'),180) is None):
+                raise ValueError()
+            clean[ident] = {'latitude':float(home['latitude']),'longitude':float(home['longitude']),
+                            'setAt':home.get('setAt') if isinstance(home.get('setAt'),str) else None}
+        return clean
+
+    def _save_homes(self,homes):
+        if homes:
+            self._save(self.home_path,{'schemaVersion':1,'homes':homes})
+        else:
+            self.home_path.unlink(missing_ok=True)
+        self._homes = homes
+
+    def _granted(self):
+        """The Tesla permissions of the account that owns the selected car."""
+        account = self._accounts.get(self._selected['accountId']) if self._selected else None
+        return set(account['tokens'].get('scopes',[])) if account else set()
+
     def _persist(self,value):
         account = self._accounts[self._active]
         self._save(account['path'],value)
@@ -304,9 +414,19 @@ class TeslaAdapter:
             accounts.append(item)
         result = {'configured':bool(self._config),'authorized':authorized,'status':status,
                 'vehicleName':self._selected['displayName'] if self._selected else None,
-                'vehicleId':self._selected['id'] if self._selected else None,'vehicles':deepcopy(self._vehicles) if authorized else [],
+                'vehicleId':self._selected['id'] if self._selected else None,
+                'vehicles':[dict(deepcopy(car),**({'look':dict(self._looks[car['id']])} if car['id'] in self._looks else {}))
+                            for car in self._vehicles] if authorized else [],
                 'accounts':accounts,'accountId':self._selected['accountId'] if self._selected else None,
-                'keyPairingURL':pairing,'commandsReady':bool(self._commands_ready()),'error':self._error}
+                'keyPairingURL':pairing,'commandsReady':bool(self._commands_ready()),'error':self._error,
+                # Tesla's last answer about SPARC's key for the selected car (None before the first check). Unlike
+                # commandsReady it does not lapse after five minutes; every command still checks again first.
+                'keyPaired':bool(self._key_paired) if self._selected and self._fleet_checked_at is not None else None}
+        if authorized and self._selected:
+            granted = self._granted()
+            # What the owner let SPARC do beyond charging, so the app can say what is missing and why.
+            result['permissions'] = {'location':'vehicle_location' in granted,'wake':'vehicle_cmds' in granted}
+            result['homeSet'] = self._selected['id'] in self._homes
         if authorized and self._charge_state is not None:
             result['chargeState']=deepcopy(self._charge_state)
         return result
@@ -322,7 +442,8 @@ class TeslaAdapter:
             self._pending = {'state':state,'clientId':client,'expiresAt':expires}
             params = {'response_type':'code','client_id':self._config['clientId'],'redirect_uri':self._config['redirectURI'],
                       'scope':' '.join(SCOPES),'state':state,'nonce':secrets.token_hex(32),
-                      'prompt_missing_scopes':'true','require_requested_scopes':'true'}
+                      # The owner may leave out location and wake; charging is checked when the token arrives.
+                      'prompt_missing_scopes':'true','require_requested_scopes':'false'}
             return {'authorizationURL':AUTHORIZE_URL+'?'+urlencode(params),'expiresAt':_stamp(expires)}
 
     async def _request(self,method,url,*,form=None,payload=None,bearer=None,proxy=False,raw=False):
@@ -352,8 +473,12 @@ class TeslaAdapter:
             data = None
         try:
             status,body = await asyncio.wait_for(self._transport(method,url,headers,data,8,context),8.5)
+        except TeslaError:
+            raise
         except (OSError,asyncio.TimeoutError):
             raise TeslaError('Tesla request could not be confirmed; it was not retried.') from None
+        if status == 408:
+            raise TeslaAsleep('The Tesla is asleep or offline.')
         if status in (401,403):
             # Only a rejected credential of the account in use marks it; a failed new sign-in leaves others alone.
             if bearer is not None or (form or {}).get('grant_type') == 'refresh_token':
@@ -370,18 +495,21 @@ class TeslaAdapter:
         except (ValueError,TypeError):
             raise TeslaError('Tesla returned an invalid response.') from None
 
-    def _token_result(self,result):
+    def _token_result(self,result,previous=None):
         life = result.get('expires_in')
         if type(life) not in (int,float) or not math.isfinite(life) or not 0 < life <= 31*86400:
             raise TeslaAuthenticationError('Tesla returned invalid authorization details.')
         if str(result.get('token_type','Bearer')).lower() != 'bearer':
             raise TeslaAuthenticationError('Tesla returned unsupported authorization details.')
-        scopes = result.get('scope',' '.join(SCOPES))
-        if not isinstance(scopes,str) or not set(SCOPES) <= set(scopes.split()):
+        # Keep what Tesla says was granted. A reply without the list keeps the earlier grant (or charging only).
+        scopes = result.get('scope')
+        granted = (set((previous or {}).get('scopes',REQUIRED_SCOPES)) if scopes is None
+                   else set(scopes.split()) if isinstance(scopes,str) else set())
+        if not set(REQUIRED_SCOPES) <= granted:
             raise TeslaAuthenticationError('Tesla did not grant the requested charging permissions.')
         tokens = {'schemaVersion':1,'accessToken':result.get('access_token'),'refreshToken':result.get('refresh_token'),
-                  'expiresAt':_stamp(self._clock().astimezone(UTC)+timedelta(seconds=life)), 'scopes':list(SCOPES),
-                  'refreshPending':False}
+                  'expiresAt':_stamp(self._clock().astimezone(UTC)+timedelta(seconds=life)),
+                  'scopes':[scope for scope in SCOPES if scope in granted],'refreshPending':False}
         return self._validate_tokens(tokens)
 
     async def complete(self,code,state,client_id=None):
@@ -438,9 +566,14 @@ class TeslaAdapter:
         previous = deepcopy(self._tokens)
         # Persist uncertainty before spending a single-use refresh token.
         self._persist(dict(previous,refreshPending=True))
-        result = await self._request('POST',TOKEN_URL,form={'grant_type':'refresh_token',
-                    'client_id':self._config['clientId'],'refresh_token':previous['refreshToken']})
-        tokens = self._token_result(result)
+        try:
+            result = await self._request('POST',TOKEN_URL,form={'grant_type':'refresh_token',
+                        'client_id':self._config['clientId'],'refresh_token':previous['refreshToken']})
+        except TeslaUnreachable:
+            # The token never reached Tesla, so it is unspent: a Pi that was offline keeps its sign-in.
+            self._persist(previous)
+            raise
+        tokens = self._token_result(result,previous)
         for key in ('vehicles','vehicleId','accountId','label','subject'):
             if key in previous: tokens[key]=previous[key]
         self._persist(tokens)
@@ -458,6 +591,16 @@ class TeslaAdapter:
         if 'response' not in value:
             raise TeslaError('Tesla did not return the requested vehicle information.')
         return value['response']
+
+    @staticmethod
+    def _clean_look(config):
+        """Only what the app needs to draw the car: model, paint, wheels and trim badge, each a short plain word."""
+        if not isinstance(config,dict): return None
+        look = {}
+        for key,name in (('car_type','carType'),('exterior_color','exteriorColor'),('wheel_type','wheelType'),('trim_badging','trimBadging')):
+            value = config.get(key)
+            if isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_ -]{1,40}',value): look[name] = value
+        return look if 'carType' in look else None
 
     @staticmethod
     def _clean_vehicles(rows):
@@ -570,39 +713,83 @@ class TeslaAdapter:
 
     async def charge_state(self):
         async with self._lock:
-            if not self._selected:
-                raise TeslaError('Select a Tesla vehicle before reading its charging state.')
-            self._active = self._selected['accountId']
-            if self._charge_state is not None:
-                self._charge_state['readFailed'] = True
-            result = await self._api('GET','/api/1/vehicles/'+self._selected['id']+'/vehicle_data?endpoints=charge_state')
-            charge = result.get('charge_state') if isinstance(result,dict) else None
-            if not isinstance(charge,dict): raise TeslaError('Tesla charging data is unavailable; the vehicle may be asleep.')
-            battery,power,state = charge.get('battery_level'),charge.get('charger_power'),charge.get('charging_state')
-            states = {'Charging':'charging','Complete':'complete','Stopped':'paused','Disconnected':'unplugged','NoPower':'waiting','Starting':'waiting'}
-            if (type(battery) not in (int,float) or not math.isfinite(battery) or not 0<=battery<=100
-                    or type(power) not in (int,float) or not math.isfinite(power) or power<0 or state not in states):
-                raise TeslaError('Tesla returned incomplete charging measurements.')
-            stamp = charge.get('timestamp',result.get('timestamp'))
-            observed,source = self._clock(),'received'
-            if type(stamp) in (int,float) and math.isfinite(stamp):
-                try: observed=datetime.fromtimestamp(stamp/1000,UTC);source='vehicle'
-                except (ValueError,OverflowError,OSError): raise TeslaError('Tesla returned an invalid observation time.') from None
-                if observed>self._clock()+timedelta(minutes=5): raise TeslaError('Tesla returned a future observation time.')
-            self._charge_state = {'batteryPercent':float(battery),'pluggedIn':state!='Disconnected','powerKW':float(power),
-                    'state':states[state],'updatedAt':_stamp(observed),'timestampSource':source,
-                    'vehicleName':self._selected['displayName'],'source':'TeslaFleetAPI'}
-            limit = charge.get('charge_limit_soc')
-            if type(limit) is int and 50 <= limit <= 100:
-                self._charge_state['targetPercent'] = limit
-            remaining = charge.get('time_to_full_charge')
-            if type(remaining) in (int,float) and math.isfinite(remaining) and 0 <= remaining <= 168:
-                self._charge_state['remainingMinutes'] = math.ceil(remaining*60)
-            # The car's own "kWh added" counter for its current charge (battery side).
-            added = charge.get('charge_energy_added')
-            if type(added) in (int,float) and math.isfinite(added) and 0 <= added <= 500:
-                self._charge_state['energyAddedKWh'] = float(added)
-            return deepcopy(self._charge_state)
+            return await self._read_charge()
+
+    async def _read_charge(self):
+        if not self._selected:
+            raise TeslaError('Select a Tesla vehicle before reading its charging state.')
+        self._active = self._selected['accountId']
+        if self._charge_state is not None:
+            self._charge_state['readFailed'] = True
+        # One request: vehicle_config draws the car in its own model, paint and wheels; drive_state says whether
+        # it is parked; location_data (only with the owner's location permission) says whether it is at home.
+        parts = ['charge_state','vehicle_config','drive_state']+(['location_data'] if 'vehicle_location' in self._granted() else [])
+        asleep = False
+        try:
+            result = await self._api('GET','/api/1/vehicles/'+self._selected['id']+'/vehicle_data?endpoints='+'%3B'.join(parts))
+        except TeslaAsleep:
+            # Tesla keeps the car's last report. Reading it never wakes the car.
+            asleep = True
+            try:
+                result = await self._api('GET','/api/1/vehicles/'+self._selected['vin']+'/vehicle_data_cached')
+            except (TeslaAuthenticationError,TeslaUnreachable):
+                raise
+            except TeslaError:
+                raise TeslaAsleep('The Tesla is asleep, and Tesla has no recent reading of it.') from None
+        if not asleep:
+            look = self._clean_look(result.get('vehicle_config') if isinstance(result,dict) else None)
+            if look: self._looks[self._selected['id']] = look
+        charge = result.get('charge_state') if isinstance(result,dict) else None
+        if not isinstance(charge,dict): raise TeslaError('Tesla charging data is unavailable; the vehicle may be asleep.')
+        battery,power,state = charge.get('battery_level'),charge.get('charger_power'),charge.get('charging_state')
+        states = {'Charging':'charging','Complete':'complete','Stopped':'paused','Disconnected':'unplugged','NoPower':'waiting','Starting':'waiting'}
+        if asleep and power is None:
+            power = 0  # an asleep car draws nothing; some cached reports leave the charger power out
+        if (type(battery) not in (int,float) or not math.isfinite(battery) or not 0<=battery<=100
+                or type(power) not in (int,float) or not math.isfinite(power) or power<0 or state not in states):
+            raise TeslaError('Tesla returned incomplete charging measurements.')
+        stamp = charge.get('timestamp',result.get('timestamp'))
+        observed,source = self._clock(),'received'
+        if type(stamp) in (int,float) and math.isfinite(stamp):
+            try: observed=datetime.fromtimestamp(stamp/1000,UTC);source='vehicle'
+            except (ValueError,OverflowError,OSError): raise TeslaError('Tesla returned an invalid observation time.') from None
+            if observed>self._clock()+timedelta(minutes=5): raise TeslaError('Tesla returned a future observation time.')
+        self._charge_state = {'batteryPercent':float(battery),'pluggedIn':state!='Disconnected','powerKW':float(power),
+                'state':states[state],'updatedAt':_stamp(observed),'timestampSource':source,
+                'vehicleName':self._selected['displayName'],'source':'TeslaFleetAPI','asleep':asleep}
+        limit = charge.get('charge_limit_soc')
+        if type(limit) is int and 50 <= limit <= 100:
+            self._charge_state['targetPercent'] = limit
+        remaining = charge.get('time_to_full_charge')
+        if type(remaining) in (int,float) and math.isfinite(remaining) and 0 <= remaining <= 168:
+            self._charge_state['remainingMinutes'] = math.ceil(remaining*60)
+        # The car's own "kWh added" counter for its current charge (battery side).
+        added = charge.get('charge_energy_added')
+        if type(added) in (int,float) and math.isfinite(added) and 0 <= added <= 500:
+            self._charge_state['energyAddedKWh'] = float(added)
+        self._note_place(result.get('drive_state') if not asleep else None, asleep)
+        return deepcopy(self._charge_state)
+
+    def _note_place(self,drive,asleep):
+        """Parked or not, and at home or not, from drive_state. Only "at home" and a rounded distance leave the Pi."""
+        if asleep:
+            self._charge_state['parked'] = True  # a car that is driving is never asleep
+            return
+        if not isinstance(drive,dict):
+            return
+        shift = drive.get('shift_state')
+        if shift is None or isinstance(shift,str):
+            self._charge_state['parked'] = shift in (None,'P')
+        lat,lon = _coordinate(drive.get('latitude'),90),_coordinate(drive.get('longitude'),180)
+        if lat is None or lon is None:
+            return
+        self._last_location = {'vehicleId':self._selected['id'],'latitude':lat,'longitude':lon,'at':self._clock()}
+        home = self._homes.get(self._selected['id'])
+        if home:
+            distance = _distance_m(lat,lon,home['latitude'],home['longitude'])
+            self._charge_state['atHome'] = distance <= HOME_RADIUS_M
+            if distance > HOME_RADIUS_M:
+                self._charge_state['homeDistanceMeters'] = int(round(distance,-2))
 
     async def command(self,name,value=None):
         if name not in ('charge_start','charge_stop','set_charge_limit'):
@@ -614,10 +801,17 @@ class TeslaAdapter:
         async with self._lock:
             await self._readiness()
             if not self._commands_ready():
-                raise TeslaError('Tesla signed charging commands are not ready; review virtual-key pairing and the local proxy.')
+                # Name the missing part, so the owner is sent to the Tesla app only when the key is the problem.
+                if not self._key_paired:
+                    raise TeslaError("Tesla has not approved SPARC's virtual-key for this car. Approve SPARC in the Tesla app, then try again.")
+                if 'vehicle_charging_cmds' not in self._tokens.get('scopes',[]):
+                    raise TeslaError('Tesla charging permission must be reviewed. Sign in with Tesla again and allow charging commands.')
+                raise TeslaError('Tesla signed charging commands are not ready; the local proxy on the Pi did not answer.')
             vehicle = await self._api('GET','/api/1/vehicles/'+self._selected['vin'])
             if not isinstance(vehicle,dict) or vehicle.get('state') != 'online':
-                raise TeslaError('The Tesla is asleep or offline. Wake it in the Tesla app, then refresh before charging.')
+                if 'vehicle_cmds' not in self._granted():
+                    raise TeslaAsleep('The Tesla is asleep or offline. Wake it in the Tesla app, then refresh before charging.')
+                await self._wake()
             access = await self._refresh()
             path = '/api/1/vehicles/'+self._selected['vin']+'/command/'+name
             result = await self._request('POST',PROXY_URL+path,proxy=True,bearer=access,
@@ -627,6 +821,69 @@ class TeslaAdapter:
                 raise TeslaError('Tesla did not confirm the charging command; it was not retried.')
             return {'accepted':True,'command':name}
 
+    async def _wake(self):
+        """Wake the selected car and wait for it to come online. Sends wake_up and nothing else with the owner's
+        Vehicle Commands permission. One request per call: Tesla allows three a minute, and each one is billed."""
+        if not self._selected:
+            raise TeslaError('Select a Tesla vehicle first.')
+        self._active = self._selected['accountId']
+        if 'vehicle_cmds' not in self._granted():
+            raise TeslaError('SPARC needs permission to wake your Tesla. Sign in with Tesla again and allow Vehicle Commands.')
+        path = '/api/1/vehicles/'+self._selected['vin']
+        try:
+            state = await self._api('POST',path+'/wake_up')
+        except TeslaAsleep:
+            state = None  # Tesla took the wake request but the car has not answered yet
+        for _ in range(WAKE_CHECKS):
+            if isinstance(state,dict) and state.get('state') == 'online':
+                return
+            await self._sleep(WAKE_INTERVAL)
+            state = await self._api('GET',path)
+        if not (isinstance(state,dict) and state.get('state') == 'online'):
+            raise TeslaAsleep('The Tesla is still waking up. Try again in a minute.')
+
+    async def wake(self):
+        """Explicit "wake and read" for the app: wakes the car, then reads it live (location included)."""
+        async with self._lock:
+            await self._wake()
+            return await self._read_charge()
+
+    async def set_home(self):
+        """Save where the selected car is now as its home, from a read in the last ten minutes (reading again if
+        needed). The place is stored on this Pi only; the app only ever learns "at home" and a rounded distance."""
+        async with self._lock:
+            if not self._selected:
+                raise TeslaError('Select a Tesla vehicle first.')
+            if 'vehicle_location' not in self._granted():
+                raise TeslaError('SPARC needs permission to see where your Tesla is. Sign in with Tesla again and allow Vehicle Location.')
+            ident = self._selected['id']
+            def fresh():
+                spot = self._last_location
+                return spot if spot and spot['vehicleId'] == ident and (self._clock()-spot['at']).total_seconds() <= 600 else None
+            if fresh() is None:
+                await self._read_charge()
+            spot = fresh()
+            if spot is None:
+                raise TeslaError("SPARC couldn't read where your Tesla is. Wake it in the Tesla app, then try again.")
+            homes = dict(self._homes)
+            homes[ident] = {'latitude':round(spot['latitude'],5),'longitude':round(spot['longitude'],5),'setAt':_stamp(self._clock())}
+            self._save_homes(homes)
+            if self._charge_state is not None and not self._charge_state.get('asleep'):
+                self._charge_state['atHome'] = True
+                self._charge_state.pop('homeDistanceMeters',None)
+            return self.public_status()
+
+    async def clear_home(self):
+        async with self._lock:
+            if not self._selected:
+                raise TeslaError('Select a Tesla vehicle first.')
+            homes = {ident:home for ident,home in self._homes.items() if ident != self._selected['id']}
+            self._save_homes(homes)
+            if self._charge_state is not None:
+                self._charge_state.pop('atHome',None)
+                self._charge_state.pop('homeDistanceMeters',None)
+            return self.public_status()
+
     async def disconnect(self,account_id=None):
         """Forget one Tesla account's sign-in, or every account's when none is named."""
         async with self._lock:
@@ -634,6 +891,12 @@ class TeslaAdapter:
                 raise TeslaError('Choose a connected Tesla account.')
             targets = list(self._accounts) if account_id is None else [account_id]
             losing_selected = self._selected is not None and self._selected['accountId'] in targets
+            # A forgotten sign-in takes its cars' saved homes with it, unless another account still has the car.
+            kept = {car['id'] for ident,account in self._accounts.items() if ident not in targets
+                    for car in account['tokens'].get('vehicles',[])}
+            if any(ident not in kept for ident in self._homes):
+                self._save_homes({ident:home for ident,home in self._homes.items() if ident in kept})
+            self._last_location = None
             for target in targets:
                 self._accounts.pop(target)['path'].unlink(missing_ok=True)
             if account_id is None:

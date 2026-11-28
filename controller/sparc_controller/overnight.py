@@ -54,8 +54,12 @@ def updated_settings(settings,body,now):
                 initialBatteryPercent=body['initialBatteryPercent'],targetBatteryPercent=body['targetPercent'],
                 screenSleepMinutes=body['screenSleepMinutes'],updatedAt=now.isoformat(),revision=previous.get('revision',0)+1)
     result=dict(settings,overnightRun=config,virtualCarState=model)
-    result['weekly']=dict(settings['weekly'],enabled=False,mode='fixed',fixedStartMinutes=body['startMinutes'],
-                          departureMinutes=body['departureMinutes'],targetPercent=body['targetPercent'])
+    if previous.get('weeklyOwned'):
+        # Only this night changes; the weekly routine plans the nights after it.
+        config.pop('weeklyOwned',None)
+    else:
+        result['weekly']=dict(settings['weekly'],enabled=False,mode='fixed',fixedStartMinutes=body['startMinutes'],
+                              departureMinutes=body['departureMinutes'],targetPercent=body['targetPercent'])
     result['today']={'targetPercent':body['targetPercent'],'departure':departure.isoformat()}
     material_change = any(config[key] != previous[key] for key in ('start','departure','initialBatteryPercent','targetBatteryPercent'))
     if material_change: result['appTestControl']={'manualState':None,'manualUntil':None}

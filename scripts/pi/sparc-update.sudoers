@@ -1,0 +1,3 @@
+# Lets hetpi install SPARC updates with no password: this one script only, with no arguments.
+# The script checks every file it installs and puts the old ones back if a test fails.
+hetpi ALL=(root) NOPASSWD: /usr/local/sbin/sparc-update ""

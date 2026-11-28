@@ -5,10 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>SPARC</title>
 <link rel="stylesheet" href="/display.css?v=ad37a2911fba">
+<link rel="stylesheet" href="/pi-fit.css?v=1">
 <script src="/display.js" defer></script>
 <script src="/qrcode.js" defer></script>
+<script src="/tesla-render.js" defer></script>
 <script src="/connections.js" defer></script>
-</head>
+<style id="kiosk-status">#link{visibility:hidden}</style></head>
 <body>
 <svg class="sprite" aria-hidden="true" focusable="false">
   <symbol id="i-bolt" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12z"/></symbol>
@@ -47,14 +49,6 @@
 
   <main class="views">
     <section class="view view-charge" id="view-charge" aria-label="Charge">
-      <div class="card tesla-manual" id="tesla-charge" hidden>
-        <h1 id="tesla-live-name">Tesla</h1>
-        <p class="sub" id="tesla-live-status">Refresh to read your car.</p>
-        <p class="soc num" id="tesla-live-battery">—</p>
-        <p class="caption num" id="tesla-live-power">—</p>
-        <div class="save-row"><button class="btn cta" type="button" data-tesla-command="charge_start">Start charging</button><button class="btn" type="button" data-tesla-command="charge_stop">Stop charging</button><button class="btn" type="button" data-tesla-refresh>Refresh car</button><button class="btn" type="button" data-connection-mode="tesla">Tesla settings</button></div>
-        <p class="hint" id="tesla-live-message" role="status"></p>
-      </div>
       <div class="hero">
         <div class="hero-head">
           <span class="chip" id="chip"><span class="ping"></span><span id="chip-label">Connecting</span></span>
@@ -66,6 +60,7 @@
             <div class="ground" aria-hidden="true"></div>
             <div class="zaps" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
             <img id="vehicle-image" src="/truck.webp" alt="Your Cybertruck" draggable="false">
+            <img id="vehicle-render" alt="" draggable="false" hidden>
             <svg id="vehicle-generic" class="vehicle-generic" viewBox="0 0 400 240" role="img" aria-label="Virtual car" hidden><path d="m74 134 37-58q8-13 27-13h125q20 0 29 16l34 55 31 17v42H44v-42z" fill="#b7c1bc" stroke="#e8efea" stroke-width="4"/><path d="m114 128 29-44h114l27 44z" fill="#18342b"/><path d="M205 84v44M74 151h252" stroke="#e2eae4" stroke-width="4"/><circle cx="107" cy="191" r="27" fill="#101713" stroke="#d1dcd5" stroke-width="6"/><circle cx="293" cy="191" r="27" fill="#101713" stroke="#d1dcd5" stroke-width="6"/><text id="vehicle-generic-name" x="200" y="35" fill="#e2eae4" font-size="24" text-anchor="middle">Model 3</text></svg>
             <svg class="lightbar" viewBox="0 0 1536 1024" aria-hidden="true">
               <defs><filter id="lb-glow" x="-10%" y="-300%" width="120%" height="700%"><feGaussianBlur stdDeviation="10"/></filter></defs>
@@ -105,7 +100,7 @@
         <div class="tiles">
           <div class="tile"><p class="label">Added</p><p class="v num"><span id="added">—</span><small> kWh</small></p></div>
           <div class="tile"><p class="label" id="left-label">To target</p><p class="v num" id="left">—</p></div>
-          <div class="tile"><p class="label">Energy cost estimate</p><p class="v num" id="cost">—</p></div>
+          <div class="tile"><p class="label" id="cost-label">Energy cost estimate</p><p class="v num" id="cost">—</p></div>
         </div>
       </div>
 
@@ -126,7 +121,7 @@
           <div class="stepper night-field"><button class="round" type="button" id="campaign-start-less" aria-label="Start 15 minutes earlier">−</button><div class="val"><span class="cap">Charging allowed from</span><span class="num" id="campaign-start">—</span></div><button class="round" type="button" id="campaign-start-more" aria-label="Start 15 minutes later">+</button></div>
           <div class="stepper night-field"><button class="round" type="button" id="campaign-ready-less" aria-label="Ready 15 minutes earlier">−</button><div class="val"><span class="cap">Ready by</span><span class="num" id="campaign-ready">—</span></div><button class="round" type="button" id="campaign-ready-more" aria-label="Ready 15 minutes later">+</button></div>
           <div class="stepper night-field"><button class="round" type="button" id="campaign-target-less" aria-label="Decrease routine target battery">−</button><div class="val"><span class="cap">Target battery</span><span class="num" id="campaign-target">—</span></div><button class="round" type="button" id="campaign-target-more" aria-label="Increase routine target battery">+</button></div>
-          <div class="stepper night-field"><button class="round" type="button" id="campaign-initial-less" aria-label="Decrease routine starting battery">−</button><div class="val"><span class="cap">Starting test battery</span><span class="num" id="campaign-initial">—</span></div><button class="round" type="button" id="campaign-initial-more" aria-label="Increase routine starting battery">+</button></div>
+          <div class="stepper night-field"><button class="round" type="button" id="campaign-initial-less" aria-label="Decrease routine starting battery">−</button><div class="val"><span class="cap" id="campaign-initial-cap">Starting test battery</span><span class="num" id="campaign-initial">—</span></div><button class="round" type="button" id="campaign-initial-more" aria-label="Increase routine starting battery">+</button></div>
           <div class="stepper night-field"><button class="round" type="button" id="campaign-date-less" aria-label="First night one day earlier">−</button><div class="val"><span class="cap">First night</span><span class="num" id="campaign-date">—</span></div><button class="round" type="button" id="campaign-date-more" aria-label="First night one day later">+</button></div>
           <div class="stepper night-field"><button class="round" type="button" id="campaign-nights-less" aria-label="One fewer night">−</button><div class="val"><span class="cap">Number of nights</span><span class="num" id="campaign-nights">—</span></div><button class="round" type="button" id="campaign-nights-more" aria-label="One more night">+</button></div>
           <div class="stepper night-field"><button class="round" type="button" id="campaign-sleep-less" aria-label="Decrease routine screen timeout">−</button><div class="val"><span class="cap">Screen off after</span><span class="num" id="campaign-sleep">—</span></div><button class="round" type="button" id="campaign-sleep-more" aria-label="Increase routine screen timeout">+</button></div>
@@ -155,7 +150,7 @@
           </div>
           <div class="stepper night-field">
             <button class="round" type="button" id="night-initial-less" aria-label="Decrease starting test battery"><svg class="i"><use href="#i-minus"/></svg></button>
-            <div class="val"><span class="cap">Starting test battery</span><span class="num" id="night-initial">—</span></div>
+            <div class="val"><span class="cap" id="night-initial-cap">Starting test battery</span><span class="num" id="night-initial">—</span></div>
             <button class="round" type="button" id="night-initial-more" aria-label="Increase starting test battery"><svg class="i"><use href="#i-plus"/></svg></button>
           </div>
           <div class="stepper night-field">
@@ -418,6 +413,9 @@
 
   <canvas class="confetti" id="confetti" aria-hidden="true"></canvas>
 </div>
-  <script src="/combined-savings.js?v=553f0f2fcf14" defer></script>
+  <script src="/combined-savings.js?v=1794611007" defer></script>
+  <script src="/settings-panel.js?v=1794611492" defer></script>
+  <script src="/schedule-panel.js?v=1794611045" defer></script>
+  <script src="/charge-panel.js?v=1794611543" defer></script>
 </body>
 </html>

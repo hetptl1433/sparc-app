@@ -113,8 +113,20 @@ class RoutineControlsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_screen_routine_rejects_cross_origin_and_legacy_schedule_does_not_conflict(self):
         self.assertEqual((await self.http('POST','/api/campaign',self.body(),origin='https://example.com'))[0],403)
-        result=await self.exchange('set_weekly',self.service.settings['weekly'])
-        self.assertFalse(result['ok']);self.assertIn('Nightly routine',result['error']['message'])
+        legacy=dict(self.service.settings['weekly'])
+        self.assertFalse(legacy['enabled'])
+        night=deepcopy(self.service.settings['overnightRun'])
+        result=await self.exchange('set_weekly',legacy)
+        self.assertTrue(result['ok'])
+        self.assertTrue(self.service.settings['campaign']['enabled'])
+        self.assertEqual(self.service.settings['overnightRun'],night)
+        # Saving a weekly routine that is on replaces the campaign; the campaign's nights stay recorded.
+        revision=self.service.settings['campaign']['revision']
+        result=await self.exchange('set_weekly',dict(legacy,enabled=True,mode='smart',days=[1,2,3,4,5,6,7]))
+        self.assertTrue(result['ok'])
+        self.assertFalse(self.service.settings['campaign']['enabled'])
+        self.assertEqual(self.service.settings['campaign']['revision'],revision+1)
+        self.assertTrue(self.service.settings['weekly']['enabled'])
 
     async def test_live_routine_survives_controller_restart_and_keeps_the_identity(self):
         await self.exchange('set_campaign',self.body(targetBatteryPercent=85))

@@ -86,6 +86,12 @@ class ConnectionDomainTests(unittest.TestCase):
         self.assertTrue(view(result,runtime,now=NOW)['ready'])
         result['connection']['smartPlug']['address'] = '192.168.1.91'
         self.assertFalse(view(result,runtime,now=NOW)['ready'])
+        # Tesla's last key answer reaches the phone, but readiness still follows the live check.
+        tesla_mode = updated(self.settings,{'mode':'tesla','expectedRevision':0},NOW)
+        runtime['tesla']['keyPaired'] = True
+        public = view(tesla_mode,runtime,now=NOW)
+        self.assertIs(public['tesla']['keyPaired'],True)
+        self.assertFalse(public['ready'])
 
     def test_invalid_inputs_and_secret_fields_are_rejected(self):
         for body in ({'mode':'fake','expectedRevision':0}, {'mode':'virtual','expectedRevision':True},

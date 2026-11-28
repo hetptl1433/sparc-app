@@ -51,6 +51,11 @@ class FakeFleet:
         self.fail_read = False
         self.fail_command = False
         self.stale = False
+        # What the car is doing; commands change it the way a real car would.
+        self.car = 'waiting'
+        self.plugged = True
+        self.at_home = None
+        self.asleep = False
         self.state = {'configured':True,'authorized':False,'status':'authorization_required','vehicleName':None,
                       'vehicleId':None,'vehicles':[],'commandsReady':False,'error':None}
 
@@ -80,9 +85,27 @@ class FakeFleet:
         if self.fail_read:
             raise ValueError('Tesla could not be read.')
         stamp = self.clock()-timedelta(minutes=10) if self.stale else self.clock()
-        self.state['chargeState'] = {'batteryPercent':62,'pluggedIn':True,'powerKW':7,'updatedAt':stamp.isoformat(),
-                                    'state':'charging','timestampSource':'vehicle','targetPercent':80}
+        self.state['chargeState'] = {'batteryPercent':62,'pluggedIn':self.plugged,'powerKW':7,'updatedAt':stamp.isoformat(),
+                                    'state':self.car if self.plugged else 'unplugged','timestampSource':'vehicle','targetPercent':80,
+                                    'asleep':self.asleep,'parked':True}
+        if self.at_home is not None and not self.asleep:
+            self.state['chargeState']['atHome'] = self.at_home
         return deepcopy(self.state['chargeState'])
+
+    async def wake(self):
+        self.calls.append(('wake',None))
+        self.asleep = False
+        return await self.charge_state()
+
+    async def set_home(self):
+        self.calls.append(('set_home',None))
+        self.state['homeSet'] = True
+        return self.public_status()
+
+    async def clear_home(self):
+        self.calls.append(('clear_home',None))
+        self.state['homeSet'] = False
+        return self.public_status()
 
     async def check_readiness(self):
         self.calls.append(('check_readiness',None))
@@ -92,6 +115,7 @@ class FakeFleet:
         self.calls.append(('command',(name,value)))
         if self.fail_command:
             raise ValueError('Tesla could not confirm the command; it was not retried.')
+        self.car = {'charge_start':'charging','charge_stop':'paused'}.get(name,self.car)
         return {'accepted':True,'command':name}
 
     async def disconnect(self,account_id=None):
@@ -139,8 +163,9 @@ class ConnectionsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['ok'],result)
         self.assertTrue(result['body']['storedOnly'])
         self.assertEqual(result['body']['connections']['activeMode'],'tesla')
-        self.assertFalse(self.service.settings['campaign']['enabled'])
-        self.assertEqual(self.service.settings['campaign']['revision'],before['campaign']['revision']+1)
+        # The routine keeps running: from now on it charges the Tesla, exactly as it charged the virtual car.
+        self.assertTrue(self.service.settings['campaign']['enabled'])
+        self.assertEqual(self.service.settings['campaign']['revision'],before['campaign']['revision'])
         for key in ('virtualCarState','overnightRun','weekly','today','appTestControl','smartChargePlan'):
             self.assertEqual(self.service.settings.get(key),before.get(key))
         self.assertEqual(self.fleet.calls,[('check_readiness',None),('charge_state',None)])
@@ -152,7 +177,7 @@ class ConnectionsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(session['simulated'] for session in history['body']['sessions']))
         back = await self.request('a','activate_connection',{'mode':'virtual'})
         self.assertTrue(back['ok'])
-        self.assertFalse(self.service.settings['campaign']['enabled'])
+        self.assertTrue(self.service.settings['campaign']['enabled'])
         self.assertEqual(self.service.settings['virtualCarState'],before['virtualCarState'])
 
     async def test_activation_requires_ready_fresh_vehicle_data_and_failed_save_does_not_switch(self):
@@ -182,11 +207,12 @@ class ConnectionsServiceTests(unittest.IsolatedAsyncioTestCase):
             snap = await self.request('a','get_snapshot')
             self.assertTrue(snap['ok'])
             self.assertFalse(snap['body']['virtualCar'])
-            self.assertTrue(snap['body']['manualOnly'])
-            self.assertFalse(snap['body']['scheduleAvailable'])
+            # The same snapshot as the virtual car's: the routine's target and plan, the car's own battery.
+            self.assertFalse(snap['body']['manualOnly'])
+            self.assertTrue(snap['body']['scheduleAvailable'])
             self.assertEqual(snap['body']['batteryPercent'],62)
         self.assertEqual(len(self.fleet.calls),calls)
-        for operation,name in (('charge_now','charge_start'),('pause','charge_stop'),('resume','charge_start'),('end','charge_stop')):
+        for operation,name in (('charge_now','charge_start'),('pause','charge_stop'),('charge_now','charge_start'),('end','charge_stop')):
             result = await self.request('b',operation)
             self.assertTrue(result['ok'],result)
             self.assertTrue(result['body']['accepted'])
@@ -223,6 +249,52 @@ class ConnectionsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Refresh',accepted['body']['warning'])
         self.assertEqual(self.service.settings['virtualCarState'],before['virtualCarState'])
 
+    async def test_a_command_that_cannot_work_is_refused_with_the_reason_and_never_sent(self):
+        await self.ready_tesla()
+        await self.request('a','activate_connection',{'mode':'tesla'})
+        self.fleet.plugged = False
+        refused = await self.request('a','charge_now')
+        self.assertFalse(refused['ok'])
+        self.assertIn("isn't plugged in",refused['error']['message'])
+        self.fleet.plugged, self.fleet.at_home = True, False
+        refused = await self.request('a','charge_now')
+        self.assertIn("isn't at home",refused['error']['message'])
+        self.fleet.at_home = True
+        self.fleet.car = 'complete'
+        refused = await self.request('a','charge_now')
+        self.assertIn('already charged',refused['error']['message'])
+        refused = await self.request('a','tesla_command',{'command':'charge_stop'})
+        self.assertIn('nothing to stop',refused['error']['message'])
+        self.assertFalse(any(name=='command' for name,_ in self.fleet.calls))
+        self.fleet.car = 'waiting'
+        self.assertTrue((await self.request('a','charge_now'))['ok'])
+        self.assertEqual(sum(name=='command' for name,_ in self.fleet.calls),1)
+
+    async def test_an_asleep_tesla_is_woken_only_with_the_owners_permission(self):
+        await self.ready_tesla()
+        await self.request('a','activate_connection',{'mode':'tesla'})
+        self.fleet.asleep = True
+        refused = await self.request('a','charge_now')
+        self.assertFalse(refused['ok'])
+        self.assertIn('asleep',refused['error']['message'])
+        self.assertIn('Vehicle Commands',refused['error']['message'])
+        self.assertFalse(any(name in ('wake','command') for name,_ in self.fleet.calls))
+        self.fleet.state['permissions'] = {'location':False,'wake':True}
+        accepted = await self.request('a','charge_now')
+        self.assertTrue(accepted['ok'],accepted)
+        names = [name for name,_ in self.fleet.calls]
+        self.assertLess(names.index('wake'),names.index('command'))
+        self.assertEqual(names.count('wake'),1)
+
+    async def test_wake_and_home_requests_reach_the_tesla_adapter(self):
+        await self.ready_tesla()
+        for operation in ('tesla_wake','tesla_set_home','tesla_clear_home'):
+            self.assertFalse((await self.request('a',operation,{'extra':True}))['ok'])
+            result = await self.request('a',operation,{})
+            self.assertTrue(result['ok'],result)
+        self.assertEqual([name for name,_ in self.fleet.calls if name in ('wake','set_home','clear_home')],['wake','set_home','clear_home'])
+        self.assertFalse(any(name=='command' for name,_ in self.fleet.calls))
+
     async def test_real_commands_require_activation_validate_payload_and_persist_across_restart(self):
         await self.ready_tesla()
         denied = await self.request('a','tesla_command',{'command':'charge_stop'})
@@ -233,12 +305,12 @@ class ConnectionsServiceTests(unittest.IsolatedAsyncioTestCase):
                      {'command':'charge_start','extra':True}):
             self.assertFalse((await self.request('a','tesla_command',body))['ok'])
         self.assertFalse(any(name=='command' for name,_ in self.fleet.calls))
-        accepted = await self.request('a','tesla_command',{'command':'set_charge_limit','value':80})
+        accepted = await self.request('a','tesla_command',{'command':'set_charge_limit','value':85})
         self.assertTrue(accepted['ok'])
         self.service = self.make_service()
         self.channels = self.make_channels()
         self.assertEqual(self.service.active_connection_mode,'tesla')
-        self.assertFalse(self.service.settings['campaign']['enabled'])
+        self.assertTrue(self.service.settings['campaign']['enabled'])
         self.assertEqual((await self.request('a','get_snapshot'))['body']['state'],'offline')
         self.assertFalse((await self.request('a','pause'))['ok'])
 

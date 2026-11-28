@@ -265,7 +265,8 @@ class TeslaHistoryServiceTests(connections.ConnectionsServiceTests):
         await self.service.poll_tesla_session()
         self.assertEqual(self.reads(), reads + 2)
         self.now += timedelta(minutes=5)
-        self.fleet.script = [('paused', 0, 3.9, 51)]
+        # The read before Stop finds it charging; the read after finds it stopped.
+        self.fleet.script = [('charging', 7.2, 3.9, 51), ('paused', 0, 3.9, 51)]
         stopped = await self.request('a', 'pause')
         self.assertTrue(stopped['ok'], stopped)
         self.now += timedelta(hours=2)

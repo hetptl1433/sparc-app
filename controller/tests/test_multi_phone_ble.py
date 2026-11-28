@@ -109,6 +109,35 @@ class MultiPhoneBLETests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rx.queues)
         self.assertFalse(rx.processing)
 
+    async def test_reported_mtu_sends_bigger_notifications_that_still_reassemble(self):
+        service=AuthenticatedService();rx=self.create_rx(service)
+        ident,request=service.request('x'*600)
+        rx.WriteValue(frame(request),{**options(1),'mtu':Variant('q',185)})
+        await self.drain()
+        self.assertTrue(all(1<=len(value)<=182 for value in self.notifications))
+        self.assertTrue(any(len(value)==182 for value in self.notifications))
+        reply=service.channel.open(self.decoded_packets()[0],'d2c')
+        self.assertEqual(reply['id'],ident)
+
+    def test_chunk_size_uses_the_smallest_recent_mtu_and_falls_back_to_20(self):
+        rx=self.create_rx(FunctionService(None))
+        self.assertEqual(rx.chunk_size(),20)
+        rx.mtus={peer(1):(185,100.0),peer(2):(517,100.0)}
+        self.assertEqual(rx.chunk_size(now=101.0),182)
+        rx.mtus={peer(2):(517,100.0)}
+        self.assertEqual(rx.chunk_size(now=101.0),512)
+        # A phone that went quiet no longer limits the size; with none left it is 20 again.
+        self.assertEqual(rx.chunk_size(now=100.0+121),20)
+
+    def test_out_of_range_mtu_is_ignored(self):
+        rx=self.create_rx(FunctionService(None))
+        # One byte of a frame header: buffered, never dispatched.
+        for index,bad in enumerate((Variant('q',22),Variant('q',600),Variant('s','185')),start=1):
+            rx.WriteValue(b'\x00',{**options(index),'mtu':bad})
+        self.assertEqual(rx.mtus,{})
+        rx.WriteValue(b'\x00',{**options(4),'mtu':Variant('q',185)})
+        self.assertEqual(rx.mtus[peer(4)][0],185)
+
     async def test_one_peer_fifo_accepts_bounded_requests_while_another_peer_stays_responsive(self):
         blocked=asyncio.Event();entered=asyncio.Event();other_done=asyncio.Event();calls=[]
         async def handle(packet,transport):

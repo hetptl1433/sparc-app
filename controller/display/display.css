@@ -492,14 +492,9 @@ button:focus-visible { outline: 2px solid var(--live); outline-offset: 3px; }
 /* Shared connection setup */
 .connection-choices{grid-column:1/-1}.connection-choice-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0}.connection-choice-grid .btn{justify-content:center;min-height:54px}.connection-card{max-height:94vh;overflow-y:auto}.connection-card h3{font-size:19px;margin:24px 0 12px}.connection-card section{border-top:1px solid #ffffff18;margin-top:18px;padding-top:2px}.connection-active{font-size:13px;color:#9fe870;margin:16px 0}.connection-field{display:flex;flex-direction:column;gap:8px;margin:16px 0;font-size:14px}.connection-field input,.connection-field select,#connection-tesla-link{font:inherit;color:inherit;background:#202521;border:1px solid #ffffff30;border-radius:12px;min-height:48px;padding:12px;width:100%;box-sizing:border-box}.connection-field select{color-scheme:dark}.connection-toggle{display:flex;gap:12px;align-items:center;margin:16px 0;min-height:44px}.connection-toggle input{width:22px;height:22px;accent-color:#a9ef76}.connection-card .save-row{flex-wrap:wrap}.connection-card .caption{line-height:1.5}#connection-tesla-link-box{margin-top:18px}#connection-modes{margin-top:18px}
 .vehicle-generic{position:absolute;inset:5% 10%;width:80%;height:90%;filter:drop-shadow(0 18px 26px #0008)}
+#vehicle-render{object-fit:contain}
 #connection-tesla-qr{display:block;max-width:280px;width:100%;height:auto;margin:16px auto;background:white;border-radius:10px;image-rendering:pixelated}
 
-#view-charge.is-tesla > :not(#tesla-charge) { display: none; }
-#view-charge.is-tesla { display: block; padding: 24px; }
-.tesla-manual { max-width: 860px; margin: auto; padding: 32px; }
-.tesla-manual .save-row { margin-top: 24px; }
-#view-schedule.is-tesla > :not(.tesla-schedule-note) { display: none; }
-.tesla-schedule-note { margin: 24px; }
 
 /* Combined savings card */
 .combined-savings { padding: 24px; }

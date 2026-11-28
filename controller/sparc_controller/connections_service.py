@@ -5,7 +5,7 @@ Hardware probes are read-only; real relay actions are separate explicit calls.
 """
 from copy import deepcopy
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 from pathlib import Path
@@ -15,6 +15,10 @@ import socket
 from .connection import normalize, updated, view
 from .clients import control_state
 from .shelly import ShellyClient, ShellyError, local_address
+
+HOLD_HOURS = 12
+ROUTINE_WAKES_PER_NIGHT = 3  # Tesla bills each wake; the routine needs one to start a paused charge
+ROUTINE_LOG_SIZE = 200
 
 
 async def resolve_shelly_address(value):
@@ -55,7 +59,8 @@ class ConnectionServiceMixin:
         from .tesla import TeslaAdapter
         normalize(self.settings.get('connection'))
         self._connection_save = save
-        self._connection_lock = asyncio.Lock()
+        # A reset reloads connections while holding this lock, so it is made only once.
+        if not hasattr(self, '_connection_lock'): self._connection_lock = asyncio.Lock()
         active = self.settings.get('activeConnection', {'mode':'virtual'})
         if not isinstance(active,dict) or active.get('mode') not in ('virtual','tesla'):
             raise ValueError('The active connection setting needs review on the Pi.')
@@ -63,6 +68,12 @@ class ConnectionServiceMixin:
         self._shelly_client = None
         self._shelly_address = None
         self._plug_demo_on = False
+        # The routine's last refused command and when it may try again, its reason, and its last target check.
+        self._routine_retry = None
+        self._routine_note = None
+        self._routine_target_read = None
+        self._routine_read_at = None
+        self._routine_wakes = None  # (night's sessionId, wakes the routine used that night)
         self.tesla = TeslaAdapter(self.state_dir, save=save, clock=self.clock)
 
     @property
@@ -107,14 +118,14 @@ class ConnectionServiceMixin:
         return selected is not None and selected == self.settings.get('activeConnection',{}).get('vehicleId')
 
     def tesla_snapshot(self):
-        """Cached vehicle measurements only. Routine/price simulation is never a Tesla plan."""
+        """The Tesla in the same fields as the virtual car: its own measurements, the routine's plan."""
         now = self.clock().astimezone(timezone.utc)
         status = self.connections_view()['tesla']
         charge = status.get('chargeState') or {}
         available = (status['authorized'] and self._active_tesla_selected()
                      and charge.get('stale') is False and charge.get('timestampSource') == 'vehicle')
         stamp = now.isoformat().replace('+00:00','Z')
-        return {'state':charge.get('state','offline') if available else 'offline',
+        result = {'state':charge.get('state','offline') if available else 'offline',
                 'batteryPercent':int(charge.get('batteryPercent',0)),
                 'targetPercent':charge.get('targetPercent',80), 'targetAvailable':'targetPercent' in charge,
                 'readyBy':stamp,'windowStart':stamp,'windowEnd':stamp,
@@ -127,6 +138,38 @@ class ConnectionServiceMixin:
                 'telemetryStale':not available,'energyAvailable':False,'rateAvailable':False,
                 'costAvailable':False,'costFinal':False,'savingsAvailable':False,'scheduleAvailable':False,
                 'control':control_state(self.settings)}
+        routine = self._tesla_routine(charge)
+        if routine is None:
+            return result
+        from . import tesla_routine
+        result.update(tesla_routine.snapshot_fields(routine, self.settings, now, charge))
+        result['targetAvailable'] = True
+        if self._routine_note:
+            result['routineIssue'] = self._routine_note
+        if available:
+            result['state'] = tesla_routine.shown_state(routine, self.settings, now, charge)
+        if self.pricing is not None:
+            rate = self.pricing.state().get('rateCents')
+            result.update(realPricing=True, rateAvailable=rate is not None, currentRateCents=rate or 0.0)
+        # Energy and cost of the charge SPARC started, as the virtual car shows its own.
+        session = self.history.tesla.current() if self.history is not None else None
+        vehicle = status.get('vehicleId')
+        if session and session['car']['vehicleId'] == vehicle and session.get('energyKWh') is not None:
+            cost = session.get('costUSD')
+            result.update(energyKWh=session['energyKWh'], energyAvailable=True,
+                          estimatedCost=cost or 0.0, costAvailable=cost is not None and not session.get('unpricedEnergyKWh'),
+                          costFinal=session.get('costFinal') is True)
+        return result
+
+    def _tesla_routine(self, reading=None):
+        """The routine for the active Tesla; None without app_test (no routine to run)."""
+        if self.app_test is None or self.active_connection_mode != 'tesla':
+            return None
+        from .tesla_routine import TeslaRoutine, capacity_kwh, power_kw
+        status = self.tesla.public_status()
+        vehicle = next((car for car in status.get('vehicles') or [] if car.get('id') == status.get('vehicleId')), None)
+        return TeslaRoutine(self.clock, self.pricing, capacity=capacity_kwh(vehicle),
+                            power=power_kw(reading if reading is not None else status.get('chargeState')))
 
     async def activate_connection(self,body,transport,client):
         if not isinstance(body,dict) or set(body) != {'mode'} or body['mode'] not in ('virtual','tesla'):
@@ -149,18 +192,23 @@ class ConnectionServiceMixin:
             active = {'mode':mode,'activatedAt':self.clock().astimezone(timezone.utc).isoformat().replace('+00:00','Z')}
             if mode == 'tesla':
                 active['vehicleId'] = self.tesla.public_status()['vehicleId']
-                if (candidate.get('campaign') or {}).get('enabled',True) and candidate.get('campaign'):
-                    campaign = candidate['campaign']
-                    candidate['campaign'] = dict(campaign,enabled=False,revision=campaign.get('revision',1)+1)
+            # The routine keeps running on whichever car is active; a hold set for the other car doesn't carry over.
+            if self.app_test is not None and mode != self.active_connection_mode:
+                candidate['appTestControl'] = {'manualState': None, 'manualUntil': None}
             candidate['activeConnection'] = active
             candidate = self.command_candidate(candidate,'activate_connection',transport,client)
             self._connection_save(self.state_dir/'settings.json',candidate)
             self.settings = candidate
             self._connection_runtime['activeMode'] = mode
             self._virtual_anchor = self.clock().astimezone(timezone.utc)
+            self._routine_retry = self._routine_note = None
+            # Plan the night for the car that now charges (its battery, size and power).
+            self.refresh_weekly_window()
+            self.refresh_smart_plan(force=True, cause='activeCarChanged')
         return {'storedOnly':True,**self.shared_state(client)}
 
-    async def tesla_command(self,body,transport,client,operation='tesla_command'):
+    async def tesla_command(self,body,transport,client,operation='tesla_command',*,check=None):
+        """Send one charging command. `check`, given the fresh reading, may refuse it (the routine's last look)."""
         if (not isinstance(body,dict) or set(body)-{'command','value'} or 'command' not in body
                 or body['command'] not in ('charge_start','charge_stop','set_charge_limit')
                 or (body['command'] == 'set_charge_limit' and (set(body) != {'command','value'}
@@ -169,9 +217,35 @@ class ConnectionServiceMixin:
             raise ValueError('Choose Charge now, Stop, or a charge limit from 50 to 100 percent.')
         if self.active_connection_mode != 'tesla' or not self._active_tesla_selected():
             raise ValueError('Activate the selected Tesla before sending a charging command.')
-        before = None
-        if body['command'] == 'charge_start':
+        from .tesla import TeslaAsleep, command_problem
+        # Read the car first, so a command that can't work is refused with the reason instead of sent.
+        try:
             before = await self.tesla.charge_state()
+        except TeslaAsleep:
+            before = {'asleep':True}
+        except (ValueError,OSError,asyncio.TimeoutError):
+            # Start needs a fresh reading (cable, location). A failed read never blocks Stop or a new limit.
+            if body['command'] == 'charge_start':
+                raise
+            before = {}
+        if before.get('asleep'):
+            if not self._can_wake():
+                raise ValueError("Your Tesla is asleep. Open the Tesla app to wake it, or sign in with Tesla again "
+                                 "and allow Vehicle Commands so SPARC can wake it.")
+            if transport == 'routine':
+                # Tesla bills each wake: the routine wakes the car only to start a planned charge, a few times a night.
+                night = (self.settings.get('overnightRun') or {}).get('sessionId')
+                used = self._routine_wakes[1] if self._routine_wakes and self._routine_wakes[0] == night else 0
+                if used >= ROUTINE_WAKES_PER_NIGHT:
+                    raise ValueError(f"Your Tesla is asleep, and SPARC already woke it {used} times tonight. "
+                                     "Open the Tesla app to wake it.")
+                self._routine_wakes = (night, used + 1)
+                self._routine_log('wake', f'woke the car ({used + 1} of {ROUTINE_WAKES_PER_NIGHT} tonight) to {body["command"]}')
+            before = await self.tesla.wake()
+        problem = command_problem(body['command'],before,body.get('value')) or (check(before) if check else None)
+        if problem:
+            raise ValueError(problem)
+        if body['command'] == 'charge_start':
             snapshot = self.tesla_snapshot()
             if snapshot['telemetryStale'] or not snapshot['pluggedIn']:
                 raise ValueError('Refresh the Tesla and connect its charging cable before starting a charge.')
@@ -181,7 +255,7 @@ class ConnectionServiceMixin:
         # Never turn an accepted command into a generic retryable response.
         warning = None
         try:
-            await self._connection_event(operation,transport,client)
+            await self._connection_event(operation,transport,client,hold=self._owner_hold(operation,body['command']))
         except OSError:
             warning = 'Tesla accepted the command, but its local activity record could not be saved.'
         after = None
@@ -223,6 +297,191 @@ class ConnectionServiceMixin:
         self._record_tesla(self.history.tesla.abandon,self.clock(),vehicle['id'] if vehicle else None)
         if vehicle is not None and reading is not None:
             self._record_tesla(self.history.tesla.observe,vehicle['id'],reading,self.clock())
+
+    async def follow_tesla_routine(self):
+        """Start and stop the active Tesla wherever the routine would charge the virtual car.
+
+        Every command goes through tesla_command: a fresh reading first, never away from home or unplugged,
+        and the car is woken only if the owner allowed it. SPARC only ever stops a charge it started, and never
+        undoes the owner's Charge now, Pause or End (app_test holds). After a refusal it waits RETRY_AFTER.
+        Returns the command sent, or None."""
+        from . import tesla_routine as plan
+        if self._tesla_routine() is None or not self._active_tesla_selected():
+            return None
+        status = self.tesla.public_status()
+        now = self.clock().astimezone(timezone.utc)
+        if status.get('authorized') and status.get('vehicleId') and status.get('keyPaired') is None:
+            # After a restart SPARC hasn't asked Tesla about its key yet. Ask (a read: no command, no wake),
+            # at most every RETRY_AFTER, so the routine runs without anyone opening the app.
+            await self._routine_readiness(now)
+            status = self.tesla.public_status()
+        if not status.get('authorized') or not (status.get('commandsReady') or status.get('keyPaired')):
+            return None
+        reading = status.get('chargeState')
+        if not reading:
+            # After a restart SPARC hasn't seen the car: read it once, then plan with its battery.
+            reading = await self._routine_read(now)
+            if not reading:
+                return None
+            async with self._lock:
+                self.refresh_smart_plan(force=True, cause='teslaFirstReading')
+        routine = self._tesla_routine(reading)
+        wanted, goal = plan.desired(routine, self.settings, now, reading)
+        want = wanted == 'charging'
+        session = self.history.tesla.current()
+        owned = session is not None and session['car']['vehicleId'] == status.get('vehicleId')
+        state = reading.get('state')
+        # Right after Start, Tesla says "Starting" (waiting) for a while; SPARC's own charge counts as charging.
+        charging = state == 'charging' or (owned and state == 'waiting')
+        if want == charging:
+            self._routine_retry = self._routine_note = None
+            if charging and owned:
+                await self._read_near_target(routine, now, reading)
+            elif charging and self._routine_night(now):
+                # A charge SPARC took over, or the reading taken just after SPARC's own Stop (Tesla still says
+                # "charging" for a few seconds): look again every RETRY_AFTER so a stale reading can't hide a
+                # car that has stopped. A read never wakes the car.
+                await self._routine_read(now, reading)
+            elif reading.get('pluggedIn') is False:
+                # SPARC can't see the cable go in without asking the car. While the routine would charge it,
+                # look again every RETRY_AFTER; the next minute acts on what it finds.
+                plugged = dict(reading, pluggedIn=True, state='waiting')
+                if plan.desired(routine, self.settings, now, plugged)[0] == 'charging':
+                    await self._routine_read(now, reading)
+            return None
+        if not want and not owned and not self._routine_night(now):
+            return None  # the owner started this charge outside SPARC, and no night of SPARC's is under way
+        if not want and self._pause_cannot_resume(routine, now, reading, goal):
+            note = ("SPARC isn't allowed to wake your Tesla, so it keeps charging instead of pausing for cheaper "
+                    "hours. Sign in with Tesla again and allow Vehicle Commands to let SPARC pause and resume.")
+            if self._routine_note != note:
+                self._routine_log('kept_charging', f"plan paused at {int(plan.car_model(reading)['batteryPercent'])}%, "
+                                                   "but SPARC can't wake the car to resume, so it keeps charging")
+            self._routine_note = note
+            return None
+        command = 'charge_start' if want else 'charge_stop'
+        retry = self._routine_retry
+        if retry and retry[0] == command and now < retry[1]:
+            return None
+
+        def still_wanted(fresh):
+            # The car's own reading has the last word: never charge past the routine's target.
+            if plan.desired(self._tesla_routine(fresh), self.settings, self.clock().astimezone(timezone.utc), fresh)[0] != 'charging':
+                return f"Your Tesla is at {int(plan.car_model(fresh)['batteryPercent'])}%, so the routine doesn't need to charge it now."
+            return None
+
+        try:
+            async with self._connection_lock:
+                if self.active_connection_mode != 'tesla' or not self._active_tesla_selected():
+                    return None
+                await self.tesla_command({'command':command}, 'routine', None,
+                                         'routine_start' if want else 'routine_stop', check=still_wanted if want else None)
+        except (ValueError, OSError, asyncio.TimeoutError) as error:
+            self._routine_retry = (command, now + plan.RETRY_AFTER)
+            self._routine_note = str(error) or 'Tesla did not answer.'
+            self._routine_log(command + '_failed', self._routine_note)
+            return None
+        self._routine_retry = None
+        self._routine_note = None
+        fresh = self.tesla.public_status().get('chargeState') or reading
+        self._routine_log(command, f"at {int(plan.car_model(fresh)['batteryPercent'])}%")
+        return command
+
+    def _can_wake(self):
+        return (self.tesla.public_status().get('permissions') or {}).get('wake') is True
+
+    def _pause_cannot_resume(self, routine, now, reading, goal):
+        """True when the routine would pause a charge for cheaper hours that it couldn't restart: a Tesla falls
+        asleep while paused, and SPARC may not wake it. Then the car keeps charging, so it's never left short.
+        The owner's own Pause or Stop, the target, and the end of the night still stop it."""
+        from . import tesla_routine as plan
+        if self._can_wake() or not self._routine_night(now):
+            return False
+        held, until = routine.control_state(self.settings)
+        if held is not None and (until is None or now < until):
+            return False
+        target = goal.target if goal else self.settings['weekly']['targetPercent']
+        return plan.car_model(reading)['batteryPercent'] < target - 1e-8
+
+    def _routine_log(self, event, detail):
+        """What the Tesla routine did, kept on the Pi (last ROUTINE_LOG_SIZE events) for GET /api/routine-log."""
+        entry = {'at': self.clock().astimezone(timezone.utc).isoformat(), 'event': event, 'detail': detail,
+                 'night': (self.settings.get('overnightRun') or {}).get('sessionId')}
+        log = (self.routine_log_view() + [entry])[-ROUTINE_LOG_SIZE:]
+        self._routine_events = log
+        try:
+            self._connection_save(self.state_dir/'tesla-routine-log.json', {'events': log})
+        except (OSError, TypeError, ValueError):
+            pass  # the log never stops the routine
+
+    def routine_log_view(self):
+        if getattr(self, '_routine_events', None) is None:
+            try:
+                saved = json.loads((self.state_dir/'tesla-routine-log.json').read_text())
+                events = saved.get('events') if isinstance(saved, dict) else None
+                self._routine_events = [e for e in events if isinstance(e, dict)][-ROUTINE_LOG_SIZE:] if isinstance(events, list) else []
+            except (OSError, ValueError):
+                self._routine_events = []
+        return list(self._routine_events)
+
+    async def _routine_readiness(self, now):
+        from .tesla_routine import RETRY_AFTER
+        checked = getattr(self, '_routine_ready_at', None)
+        if checked is not None and now - checked < RETRY_AFTER:
+            return
+        self._routine_ready_at = now
+        async with self._connection_lock:
+            try:
+                await self.tesla.check_readiness()
+            except (ValueError, OSError, asyncio.TimeoutError):
+                pass
+
+    def _routine_night(self, now):
+        """True while a priced night SPARC plans (weekly routine, Apple Calendar or campaign) is under way.
+
+        Then SPARC runs the car's charging even if the charge began without it: a Tesla starts charging by
+        itself when it is plugged in. The owner's Charge now in SPARC still wins (desired() keeps it charging)."""
+        from .app_test import smart_plan_enabled
+        if not smart_plan_enabled(self.settings, now):
+            return False
+        try:
+            start = datetime.fromisoformat(self.settings['overnightRun']['start']).astimezone(timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return start <= now
+
+    async def _routine_read(self, now, reading=None):
+        """One read for the routine, at most every RETRY_AFTER and never while the last reading is newer.
+        It never wakes the car: an asleep car answers with its last report."""
+        from .tesla_routine import RETRY_AFTER
+        try:
+            seen = datetime.fromisoformat(str(reading['updatedAt']).replace('Z','+00:00')) if reading else None
+        except (KeyError, ValueError):
+            seen = None
+        if any(moment is not None and now - moment < RETRY_AFTER for moment in (self._routine_read_at, seen)):
+            return None
+        self._routine_read_at = now
+        async with self._connection_lock:
+            try:
+                return await self.tesla.charge_state()
+            except (ValueError, OSError, asyncio.TimeoutError):
+                return None
+
+    async def _read_near_target(self, routine, now, reading):
+        """While SPARC's charge runs, read the car when it should reach the routine's target, so the routine
+        stops it there rather than at the next 15-minute check."""
+        from .tesla_routine import TARGET_READ_SPACING, target_reached_at
+        due = target_reached_at(routine, self.settings, now, reading)
+        last = self._routine_target_read
+        if due is None or now < due or (last is not None and now - last < TARGET_READ_SPACING):
+            return
+        self._routine_target_read = now
+        async with self._connection_lock:
+            try:
+                fresh = await self.tesla.charge_state()
+            except (ValueError, OSError, asyncio.TimeoutError):
+                return
+            self._observe_tesla(fresh)
 
     async def poll_tesla_session(self):
         """Read the Tesla only while a charge SPARC started is open (see tesla_history)."""
@@ -282,11 +541,26 @@ class ConnectionServiceMixin:
         names = {'cybertruck':'Cybertruck', 'model_x':'Model X', 'model_3':'Model 3'}
         return names[normalize(self.settings.get('connection'))['virtual']['model']]
 
-    async def _connection_event(self, operation, transport, client):
+    async def _connection_event(self, operation, transport, client, hold=None):
         async with self._lock:
-            candidate = self.command_candidate(self.settings, operation, transport, client)
+            candidate = self.settings
+            if hold is not None:
+                # The same hold Charge now, Pause and End set on the virtual car: the routine leaves the owner's choice alone.
+                value = self.app_test.command_value(hold, candidate)
+                if value.get('manualState') and value.get('manualUntil') is None:
+                    # With no schedule to end it, a real car's hold lasts 12 hours, never until some later night.
+                    until = self.clock().astimezone(timezone.utc) + timedelta(hours=HOLD_HOURS)
+                    value['manualUntil'] = until.isoformat().replace('+00:00','Z')
+                candidate = dict(candidate, appTestControl=value)
+            candidate = self.command_candidate(candidate, operation, transport, client)
             self._connection_save(self.state_dir/'settings.json', candidate)
             self.settings = candidate
+
+    def _owner_hold(self, operation, command):
+        if self.app_test is None or operation.startswith('routine_'):
+            return None
+        from .tesla_routine import hold_for
+        return hold_for(operation, command)
 
     def _saved_plug_password(self, address):
         path = self.state_dir/'smart-plug-secret.json'
@@ -393,6 +667,19 @@ class ConnectionServiceMixin:
             if self.tesla.public_status().get('vehicleId'):
                 await self.tesla.check_readiness()
                 self._observe_tesla(await self.tesla.charge_state())
+        elif operation == 'tesla_wake':
+            # Only on the owner's tap: a wake is billed, and Tesla allows three a minute.
+            if body:
+                raise ValueError('Wake the Tesla without extra fields.')
+            self._observe_tesla(await self.tesla.wake())
+        elif operation in ('tesla_set_home','tesla_clear_home'):
+            if body:
+                raise ValueError('Set or forget the Tesla home without extra fields.')
+            if operation == 'tesla_set_home':
+                await self.tesla.set_home()
+            else:
+                await self.tesla.clear_home()
+            await self._connection_event(operation, transport, client)
         elif operation == 'tesla_select_vehicle':
             if set(body) != {'vehicleId'}:
                 raise ValueError('Select a Tesla from the authorized vehicle list.')

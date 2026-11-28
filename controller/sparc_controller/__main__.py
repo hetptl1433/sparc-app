@@ -69,6 +69,7 @@ async def watch_virtual(service):
             service.advance_virtual()
             service.expire_today()
             service.refresh_calendar_window()
+            service.refresh_weekly_window()
             service.refresh_smart_plan(force=first, cause="processStart" if first else "fiveMinuteReplan")
             first = False
         try:
@@ -80,12 +81,17 @@ async def watch_virtual(service):
 
 
 async def watch_tesla_sessions(service):
-    """Costs nothing until SPARC starts a Tesla charge; then one read per 15 minutes."""
+    """Costs nothing until SPARC starts a Tesla charge; then one read per 15 minutes.
+    The nightly routine runs the active Tesla here, the same way it runs the virtual car."""
     while True:
         try:
             await service.poll_tesla_session()
         except Exception:
             print('Tesla charging history could not be updated; charging was not changed.', file=sys.stderr)
+        try:
+            await service.follow_tesla_routine()
+        except Exception:
+            print('The routine could not check the Tesla; it will try again in a minute.', file=sys.stderr)
         await asyncio.sleep(60)
 
 

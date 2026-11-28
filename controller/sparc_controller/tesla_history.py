@@ -306,6 +306,12 @@ class TeslaSessionStore:
             return record["car"]["vehicleId"] if waited >= POLL_SECONDS else None
 
     # Views -------------------------------------------------------------------
+    def current(self):
+        """The charge SPARC started and hasn't closed, as the app shows it; None if there is none. Reads nothing new."""
+        with self._lock:
+            record = self._current()
+            return None if record is None else self._public(record)
+
     def capture(self, pricing, now):
         """Settle prices for recent sessions; ComEd keeps about seven days of hours."""
         now = instant(now)

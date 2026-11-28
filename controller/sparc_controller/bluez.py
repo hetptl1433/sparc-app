@@ -1,4 +1,4 @@
-"""BlueZ GATT peripheral; responses are encrypted and framed into 20-byte notifications."""
+"""BlueZ GATT peripheral; responses are encrypted and framed into MTU-sized notifications."""
 import asyncio
 from collections import deque
 import re
@@ -20,6 +20,12 @@ SERVICE_PATH = ROOT + "/service0"
 MAX_ACTIVE_PEERS = 8
 MAX_PENDING_PER_PEER = 4
 FRAME_TTL_SECONDS = 15
+# Without a reported MTU every phone can take the 23-byte default: 20 bytes per notification.
+DEFAULT_CHUNK = 20
+# One attribute value is at most 512 bytes; BlueZ cuts a notification at (MTU - 3).
+MAX_CHUNK = 512
+# A phone's MTU counts for chunk sizing while it has written recently; notifications fan out to every subscriber.
+MTU_TTL_SECONDS = 120
 DEVICE_PATH = re.compile(r"/org/bluez/hci[0-9]+/dev_(?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2}\Z")
 
 
@@ -101,20 +107,24 @@ class TxCharacteristic(Characteristic):
             self.notification_epoch += 1
             self.emit_properties_changed({"Notifying": False})
 
-    async def send(self, data, *, epoch=None):
+    async def send(self, data, *, epoch=None, chunk=DEFAULT_CHUNK):
         epoch = self.notification_epoch if epoch is None else epoch
+        chunk = max(DEFAULT_CHUNK, min(int(chunk), MAX_CHUNK))
+        # 20-byte chunks keep the original pacing for BlueZ builds that report no MTU. With a negotiated MTU a
+        # reply needs ~9x fewer notifications, and BlueZ queues them in order, so only a short yield is needed.
+        pause = 0.015 if chunk == DEFAULT_CHUNK else 0.002
         async with self.send_lock:
             packet = frame(data)
-            for offset in range(0, len(packet), 20):
+            for offset in range(0, len(packet), chunk):
                 # Never continue a partial old response into a new subscription
                 # session, including a stop/start while this sender is queued.
                 if not self.notifying or epoch != self.notification_epoch: return False
-                self.value = packet[offset:offset+20]
+                self.value = packet[offset:offset+chunk]
                 # Value notifications fan out to all BlueZ subscribers. The
                 # encrypted response ID lets each app select its own reply;
                 # the lock covers every chunk of the complete framed packet.
                 self.emit_properties_changed({"Value": self.value})
-                await asyncio.sleep(0.015)
+                await asyncio.sleep(pause)
             return True
 
 
@@ -127,6 +137,16 @@ class RxCharacteristic(Characteristic):
         self.processing = set()
         self.inflight = set()
         self.tasks = set()
+        # peer -> (ATT MTU BlueZ reported with its latest write, monotonic time of that write)
+        self.mtus = {}
+
+    def chunk_size(self, now=None):
+        """The notification size every recent phone can receive: min(MTU) - 3, or 20 when unknown."""
+        now = time.monotonic() if now is None else now
+        self.mtus = {key: pair for key, pair in self.mtus.items() if now - pair[1] < MTU_TTL_SECONDS}
+        if not self.mtus:
+            return DEFAULT_CHUNK
+        return max(DEFAULT_CHUNK, min(min(mtu for mtu, _ in self.mtus.values()) - 3, MAX_CHUNK))
 
     @method()
     def WriteValue(self, value: 'ay', options: 'a{sv}'):
@@ -139,6 +159,9 @@ class RxCharacteristic(Characteristic):
         if options.get("offset", Variant("q", 0)).value != 0:
             raise DBusError("org.bluez.Error.InvalidOffset", "Use sequential framed writes")
         now = time.monotonic()
+        mtu = getattr(options.get("mtu"), "value", None)
+        if type(mtu) is int and 23 <= mtu <= 517:
+            self.mtus[peer] = (mtu, now)
         self.buffers = {key: pair for key, pair in self.buffers.items() if now-pair[0] < FRAME_TTL_SECONDS}
         peers = self.buffers.keys() | self.queues.keys() | self.processing
         if peer not in peers and len(peers) >= MAX_ACTIVE_PEERS:
@@ -173,7 +196,7 @@ class RxCharacteristic(Characteristic):
                 self.inflight.add(peer)
                 try:
                     response = await self.service.handle(packet, "ble")
-                    await self.tx.send(response, epoch=epoch)
+                    await self.tx.send(response, epoch=epoch, chunk=self.chunk_size())
                 except ProtocolError:
                     # Unauthenticated data gets no reply and cannot disrupt
                     # another phone or poison this peer's following request.
@@ -196,6 +219,7 @@ class RxCharacteristic(Characteristic):
         self.queues.clear()
         self.processing.clear()
         self.inflight.clear()
+        self.mtus.clear()
 
 
 class Application(ServiceInterface):

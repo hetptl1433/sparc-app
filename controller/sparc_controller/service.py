@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import socket
 import tempfile
 import time
@@ -86,6 +87,29 @@ def validate_today(value: object, *, now: datetime | None = None) -> dict | None
     return {"targetPercent": value["targetPercent"], "departure": departure.isoformat()}
 
 
+# Files that hold the owner's choices and sign-ins. A reset moves exactly these away. It keeps
+# identity.json (pairing), tesla-client.json (the Pi's Tesla app setup), prices, the planner's fit
+# and charging history.
+RESET_FILES = ("settings.json", "campaign.json", "paired-apps.json", "smart-plug-secret.json",
+               "tesla-tokens.json", "tesla-home.json")
+BIDI_CONTROLS = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+
+
+DEFAULT_BOX_NAME = "SPARC"
+MAX_BOX_NAME = 30
+
+
+def validate_profile_name(value: object) -> str | None:
+    """The SPARC box's name, shown on its screen and every phone. Empty (or "SPARC") means the default."""
+    import unicodedata
+    if not isinstance(value, str):
+        raise ValueError("Enter a name for your SPARC box, or leave it empty for SPARC.")
+    name = " ".join(value.split())
+    if len(name) > MAX_BOX_NAME or any(unicodedata.category(c) in ("Cc", "Cs", "Co", "Cn") or ord(c) in BIDI_CONTROLS for c in name):
+        raise ValueError(f"Use a name of {MAX_BOX_NAME} letters or fewer.")
+    return None if name in ("", DEFAULT_BOX_NAME) else name
+
+
 class ControllerService(ConnectionServiceMixin):
     def __init__(self, state_dir: Path, setup_seconds: int = 600, wifi=None, *, allow_wifi_provision: bool = True,
                  app_test: bool = False, clock=None, pairing_code: str | None = None):
@@ -117,6 +141,15 @@ class ControllerService(ConnectionServiceMixin):
         self.started = time.monotonic()
         self.last_contact: tuple[str, float] | None = None
         self.ble_advertising = False
+        # A reset that stopped part way leaves its moved-away files here; the owner already chose to erase them.
+        for leftover in state_dir.glob(".reset-*"):
+            shutil.rmtree(leftover, ignore_errors=True)
+        self.history = HistoryStore(state_dir, log_root=Path(os.environ.get("SPARC_HISTORY_LOG_ROOT", "/var/log/sparc")), clock=self.clock)
+        self._load_user_state()
+
+    def _load_user_state(self) -> None:
+        """Settings, saved phones and connections, read from the state folder (or defaults when absent)."""
+        state_dir = self.state_dir
         default = {"weekly": {"targetPercent": 80, "departureMinutes": 420, "days": [1,2,3,4,5],
                               "enabled": True, "mode": "smart", "fixedStartMinutes": 60}, "today": None}
         self.settings = json.loads((state_dir / "settings.json").read_text()) if (state_dir / "settings.json").exists() else default
@@ -125,7 +158,6 @@ class ControllerService(ConnectionServiceMixin):
         if "campaign" not in self.settings and (state_dir / "campaign.json").exists():
             self.settings["campaign"] = normalize_campaign(json.loads((state_dir / "campaign.json").read_text()))
             atomic_save(state_dir / "settings.json", self.settings)
-        self.history = HistoryStore(state_dir, log_root=Path(os.environ.get("SPARC_HISTORY_LOG_ROOT", "/var/log/sparc")), clock=self.clock)
         self.clients = ClientRegistry(state_dir, atomic_save, self.clock)
         self.settings["weekly"] = validate_weekly(self.settings["weekly"])
         if self.app_test:
@@ -161,9 +193,70 @@ class ControllerService(ConnectionServiceMixin):
     def shared_state(self,client=None):
         from .sleep_calendar import public as calendar_public
         result={"sleepCalendar":calendar_public(self.settings,self.clock()),"control":control_state(self.settings),"clients":self.clients.summary(client),
-                "connections":self.connections_view()}
+                "connections":self.connections_view(),"profile":self.profile_view()}
         if self.app_test is not None: result["developer"]=developer_view(self.settings,self.clock())
         return result
+
+    def profile_view(self) -> dict:
+        """The box's name; SPARC until the owner renames it."""
+        return {"name": (self.settings.get("profile") or {}).get("name") or DEFAULT_BOX_NAME}
+
+    def _reset_paths(self) -> list[Path]:
+        paths = [self.state_dir / name for name in RESET_FILES] + sorted(self.state_dir.glob("tesla-tokens-*.json"))
+        return [path for path in paths if path.exists() or path.is_symlink()]
+
+    def _carry_tesla(self, old) -> None:
+        # The rebuilt Tesla adapter has no sign-in; it keeps the old one's network transport.
+        for name in ("_transport", "_sleep"):
+            if hasattr(old, name) and hasattr(self.tesla, name):
+                setattr(self.tesla, name, getattr(old, name))
+
+    async def reset_controller(self, body, transport, client) -> dict:
+        """Erase the owner's settings, the box's name, car sign-ins and saved phones, as if SPARC were new.
+
+        Wi-Fi and pairing stay, so every phone stays connected. Charging history stays. Nothing is sent
+        to a car: SPARC simply stops controlling it. A failure part way puts every file back."""
+        if transport not in ("ble", "lan", "display"):
+            raise ValueError("Reset SPARC from its screen or a paired phone.")
+        if not isinstance(body, dict) or body != {"confirm": "reset"}:
+            raise ValueError("Confirm the reset to erase SPARC's settings.")
+        async with self._connection_lock:
+            async with self._lock:
+                # A smart plug SPARC switched on for the virtual car is switched back off first.
+                if self._plug_demo_on and self._shelly_client is not None:
+                    try:
+                        await asyncio.wait_for(self._shelly_client.set_power(False), timeout=10)
+                        self._plug_demo_on = False
+                    except (OSError, ValueError, asyncio.TimeoutError):
+                        pass
+                # The session so far goes into history before the virtual car starts over.
+                self.advance_virtual()
+                settings, pricing, now = self.history_inputs()
+                await asyncio.to_thread(self.history.capture, settings, pricing, now=now, force=True)
+                tesla, previous = self.tesla, self.settings
+                staging = Path(tempfile.mkdtemp(prefix=".reset-", dir=self.state_dir))
+                moved = []
+                try:
+                    for path in self._reset_paths():
+                        os.replace(path, staging / path.name)
+                        moved.append(path)
+                    self._load_user_state()
+                    # Phones apply settings only when this count moves forward, so the reset continues it.
+                    updated = command_settings(previous, self.settings, "reset_controller", transport, client, self.clock())
+                    atomic_save(self.state_dir / "settings.json", updated)
+                    self.settings = updated
+                except Exception:
+                    for path in reversed(moved):
+                        os.replace(staging / path.name, path)
+                    self._load_user_state()
+                    self._carry_tesla(tesla)
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+                self._carry_tesla(tesla)
+                shutil.rmtree(staging, ignore_errors=True)
+                # The phone that asked stays in the new list of phones.
+                self.clients.touch(client, transport)
+        return {"reset": True, **self.mode_info(), **self.shared_state(client)}
 
     async def capture_history(self, *, force=False):
         async with self._lock:
@@ -232,6 +325,27 @@ class ControllerService(ConnectionServiceMixin):
     def virtual_car_enabled(self) -> bool:
         return self.app_test is not None and self.app_test.virtual_enabled(self.settings)
 
+    @property
+    def routine_car_active(self) -> bool:
+        """A car the routine runs: the virtual car, or the active Tesla, exactly the same way."""
+        if self.app_test is None:
+            return False
+        return self.active_connection_mode == 'tesla' or (self.active_connection_mode == 'virtual' and self.virtual_car_enabled)
+
+    def routine_settings(self) -> dict:
+        """What a routine edit is checked against: with the Tesla active, its own battery replaces the virtual car's."""
+        reading = self.tesla.public_status().get('chargeState') if self.active_connection_mode == 'tesla' else None
+        if not reading:
+            return self.settings
+        from .tesla_routine import car_model
+        return dict(self.settings, virtualCarState=dict(self.settings['virtualCarState'], batteryPercent=car_model(reading)['batteryPercent']))
+
+    def keep_virtual_car(self, candidate: dict) -> dict:
+        """A routine edit made while the Tesla charges never changes the virtual car's battery."""
+        if self.active_connection_mode != 'tesla' or 'virtualCarState' not in self.settings:
+            return candidate
+        return dict(candidate, virtualCarState=self.settings['virtualCarState'])
+
     def mode_info(self) -> dict:
         active_virtual = self.active_connection_mode == 'virtual'
         return {"vehicleAdapterAvailable": self.tesla.public_status()['configured'],
@@ -251,7 +365,7 @@ class ControllerService(ConnectionServiceMixin):
 
     def refresh_calendar_window(self):
         """Call under _lock after settling old progress, before replanning."""
-        if self.active_connection_mode!='virtual' or not self.virtual_car_enabled:return
+        if not self.routine_car_active:return
         from .sleep_calendar import apply_window
         now=self.clock().astimezone(timezone.utc)
         candidate=apply_window(self.settings,now)
@@ -259,10 +373,21 @@ class ControllerService(ConnectionServiceMixin):
         self.history.capture(self.settings,self.pricing,now=now,force=True)
         atomic_save(self.state_dir/"settings.json",candidate);self.settings=candidate
 
+    def refresh_weekly_window(self):
+        """Plan the weekly routine's next night (see weekly_window). Call under _lock, before replanning."""
+        if not self.routine_car_active:return
+        from .weekly_window import apply_window
+        now=self.clock().astimezone(timezone.utc)
+        car='tesla' if self.active_connection_mode=='tesla' else 'virtual'
+        candidate=apply_window(self.settings,now,battery=self.routine_settings()['virtualCarState']['batteryPercent'],car=car)
+        if candidate is self.settings:return
+        self.history.capture(self.settings,self.pricing,now=now,force=True)
+        atomic_save(self.state_dir/"settings.json",candidate);self.settings=candidate
+
     def refresh_smart_plan(self, *, force=False, cause="fiveMinuteReplan", settings=None) -> None:
         """Called under _lock, after settling progress using the previous stored plan."""
         candidate = self.settings if settings is None else settings
-        if self.active_connection_mode != 'virtual' or self.pricing is None or not self.virtual_car_enabled or not smart_plan_enabled(candidate):
+        if not self.routine_car_active or self.pricing is None or not smart_plan_enabled(candidate):
             return
         from .smart_charging import make_plan
         config = candidate["overnightRun"]
@@ -285,14 +410,24 @@ class ControllerService(ConnectionServiceMixin):
             saved_decay = json.loads(raw_decay)
             decay = {key: saved_decay[key] for key in ("decay", "sourceCommit", "calibrateDays", "trainingStartInclusive", "trainingEndExclusive", "observations") if key in saved_decay}
             decay["artifactSha256"] = hashlib.sha256(raw_decay).hexdigest()
-        previous_charging = self.app_test.state_at(self.settings, now)[0] == "charging"
+        if self.active_connection_mode == 'tesla':
+            # The same plan for the real car: its last reading, battery size and charging power.
+            from .tesla_routine import car_model
+            reading = self.tesla.public_status().get('chargeState') or {}
+            routine = self._tesla_routine(reading)
+            battery, previous_charging = car_model(reading)['batteryPercent'], reading.get('state') == 'charging'
+            car = {"power_kw": routine.power, "capacity_kwh": routine.capacity}
+        else:
+            battery = candidate["virtualCarState"]["batteryPercent"]
+            previous_charging = self.app_test.state_at(self.settings, now)[0] == "charging"
+            car = {}
         from .billing import delivery_hours
         delivery = delivery_hours(now,deadline)
         plan = make_plan(now, datetime.fromisoformat(config["start"]), deadline,
-                         candidate["virtualCarState"]["batteryPercent"], config["targetBatteryPercent"],
+                         battery, config["targetBatteryPercent"],
                          self.pricing.day_ahead, self.pricing.samples,
                          previous_charging=previous_charging, mode="live", decay=decay,
-                         delivery_cents=delivery, reserve_seconds=int(config.get("readyBufferMinutes",0))*60)
+                         delivery_cents=delivery, reserve_seconds=int(config.get("readyBufferMinutes",0))*60, **car)
         plan.update(decisionSlot=int(now.timestamp()) // 300, goalSignature=signature, cause=cause)
         updated = dict(candidate, smartChargePlan=plan)
         atomic_save(self.state_dir / "settings.json", updated)
@@ -302,7 +437,7 @@ class ControllerService(ConnectionServiceMixin):
             path = Path(price_log).with_name("decisions.jsonl")
             try:
                 with path.open("a") as stream:
-                    stream.write(json.dumps({"recordedAt": now.isoformat(), "batteryPercent": updated["virtualCarState"]["batteryPercent"],
+                    stream.write(json.dumps({"recordedAt": now.isoformat(), "batteryPercent": battery,
                                              "manual": self.app_test.control_state(updated)[0], "plan": plan}, allow_nan=False) + "\n")
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -327,7 +462,10 @@ class ControllerService(ConnectionServiceMixin):
                     per_hour = snapshot["powerKW"] * VIRTUAL_EFFICIENCY / VIRTUAL_CAPACITY_KWH * 100
         if self.active_connection_mode == 'tesla':
             snapshot = self.tesla_snapshot()
-            battery, per_hour, manual = snapshot['batteryPercent'], 0.0, None
+            battery, per_hour = snapshot['batteryPercent'], 0.0
+            routine = self._tesla_routine()
+            if routine is not None and snapshot['state'] == 'charging' and snapshot['powerKW'] > 0:
+                per_hour = snapshot['powerKW'] * VIRTUAL_EFFICIENCY / routine.capacity * 100
         try:
             trip = validate_today(settings.get("today"), now=now)
         except ValueError:
@@ -342,7 +480,7 @@ class ControllerService(ConnectionServiceMixin):
                 "campaign": campaign_view(settings, now),
                 "developer": developer_view(settings,now) if self.app_test is not None else None,
                 "control":control_state(settings), "clients":self.clients.summary(),
-                "connections":self.connections_view(),
+                "connections":self.connections_view(), "profile": self.profile_view(),
                 "optimizer": settings.get("smartChargePlan"),
                 "local": {"date": local.date().isoformat(), "minutes": local.hour * 60 + local.minute},
                 "controller": {"id": self.info.device_id[:4].upper(), "bluetooth": self.ble_advertising,
@@ -401,13 +539,14 @@ class ControllerService(ConnectionServiceMixin):
     async def dispatch(self, operation: str, body: dict, transport: str, *, client=None) -> dict:
         if operation in ('set_connection_settings', 'check_smart_plug', 'set_smart_plug_power',
                          'tesla_authorize', 'tesla_complete_authorization', 'tesla_refresh',
-                         'tesla_select_vehicle', 'tesla_disconnect','activate_connection','tesla_command'):
+                         'tesla_select_vehicle', 'tesla_disconnect','activate_connection','tesla_command',
+                         'tesla_wake','tesla_set_home','tesla_clear_home'):
             async with self._connection_lock:
                 return await self.connection_dispatch(operation, body, transport, client)
         if operation == "set_sleep_windows":
             from .sleep_calendar import updated, public
             if transport not in ('ble','lan') or client is None:raise ValueError("Sync Calendar from your paired phone.")
-            if self.active_connection_mode!='virtual' or not self.virtual_car_enabled:raise ValueError("Apple Calendar schedules currently control the virtual car only.")
+            if not self.routine_car_active:raise ValueError("Turn on the virtual car or use your Tesla for charging before linking Apple Calendar.")
             async with self._lock:
                 self.advance_virtual()
                 now=self.clock().astimezone(timezone.utc)
@@ -428,6 +567,30 @@ class ControllerService(ConnectionServiceMixin):
             return self.pricing.rate_history(body.get("day"))
         if operation == "ping":
             return {"connected": True, "deviceId": self.info.device_id, **self.mode_info()}
+        if operation == "set_profile":
+            # The box's own name (SPARC by default); every phone and the Pi's screen show it.
+            if transport not in ("ble", "lan", "display"):
+                raise ValueError("Rename SPARC from its screen or a paired phone.")
+            if not isinstance(body, dict) or set(body) != {"name"}:
+                raise ValueError("Send just the name.")
+            name = validate_profile_name(body["name"])
+            async with self._lock:
+                updated = {k: v for k, v in self.settings.items() if k != "profile"}
+                if name is not None:
+                    updated["profile"] = {"name": name}
+                if updated != self.settings:
+                    atomic_save(self.state_dir / "settings.json", updated)
+                    self.settings = updated
+                return {"storedOnly": True, **self.shared_state(client)}
+        if operation == "forget_client":
+            # Disconnecting a phone takes it off this Pi's list. The phone then forgets the Pi.
+            if transport not in ("ble", "lan") or client is None:
+                raise ValueError("Disconnect from the phone you want to remove.")
+            if not isinstance(body, dict) or body:
+                raise ValueError("Disconnect without extra fields.")
+            return {"forgotten": self.clients.forget(client["id"]), "pairedCount": len(self.clients.clients)}
+        if operation == "reset_controller":
+            return await self.reset_controller(body, transport, client)
         if operation == "pair":
             # handle() has already authenticated this request and consumed its replay ID.
             # Discovery alone is untrusted; the phone must authenticate this sealed reply.
@@ -477,11 +640,12 @@ class ControllerService(ConnectionServiceMixin):
         if operation == "set_campaign":
             if (self.settings.get("sleepCalendar") or {}).get("enabled"):
                 raise ValueError("Disconnect Apple sleep calendar before editing the nightly routine.")
-            if self.active_connection_mode != 'virtual' or self.app_test is None or not self.virtual_car_enabled:
-                raise ValueError("Nightly simulation routines require the virtual car.")
+            if not self.routine_car_active:
+                raise ValueError("Turn on the virtual car or use your Tesla for charging before editing the nightly routine.")
             async with self._lock:
                 self.advance_virtual()
-                candidate = update_campaign(self.settings, body, self.clock(),last_writer_wins=True)
+                candidate = update_campaign(self.routine_settings(), body, self.clock(),last_writer_wins=True)
+                candidate = self.keep_virtual_car(candidate)
                 candidate = self.command_candidate(candidate,operation,transport,client)
                 if candidate != self.settings:
                     if self.pricing is not None and smart_plan_enabled(candidate):
@@ -527,11 +691,11 @@ class ControllerService(ConnectionServiceMixin):
                     atomic_save(self.state_dir/"settings.json",updated);self.settings=updated
                 return {"virtualCarEnabled": self.virtual_car_enabled, **self.mode_info(),**self.shared_state(client)}
         if operation == "set_overnight":
-            if self.active_connection_mode != 'virtual' or self.app_test is None or not self.virtual_car_enabled:
-                raise ValueError("Overnight test controls require the virtual car.")
+            if not self.routine_car_active:
+                raise ValueError("Turn on the virtual car or use your Tesla for charging before editing tonight's charge.")
             async with self._lock:
                 self.advance_virtual()
-                updated = updated_settings(self.settings, body, self.clock())
+                updated = self.keep_virtual_car(updated_settings(self.routine_settings(), body, self.clock()))
                 if updated.get("campaign"):
                     updated["campaign"] = dict(updated["campaign"], revision=updated["campaign"]["revision"]+1)
                 updated=self.command_candidate(updated,operation,transport,client)
@@ -544,15 +708,18 @@ class ControllerService(ConnectionServiceMixin):
         if operation in ("set_weekly", "set_today"):
             if (self.settings.get("sleepCalendar") or {}).get("enabled"):
                 raise ValueError("Disconnect Apple sleep calendar before editing this schedule.")
-            if self.active_connection_mode == 'tesla':
-                raise ValueError('Tesla currently supports manual charging. Switch to Virtual to edit a simulated schedule.')
-            if self.settings.get("campaign"):
-                raise ValueError("This Pi uses a Nightly routine. Edit that routine to change its charging schedule.")
+            campaign = self.settings.get("campaign") or {}
+            if operation == "set_today" and campaign.get("enabled"):
+                raise ValueError("Your nightly campaign sets tonight's charge. Save a weekly routine to replace it.")
             async with self._lock:
                 self.advance_virtual()
                 updated = dict(self.settings)
                 if operation == "set_weekly":
                     updated["weekly"] = validate_weekly(body)
+                    if updated["weekly"]["enabled"] and campaign.get("enabled"):
+                        # Saving the weekly routine replaces the nightly campaign; its recorded nights stay in history.
+                        updated["campaign"] = dict(campaign, enabled=False, revision=campaign.get("revision", 1)+1)
+                        updated["today"] = None  # the campaign's own night, not a one-time trip of yours
                 else:
                     updated["today"] = validate_today(body.get("today"), now=self.clock())
                 if self.app_test:
@@ -562,6 +729,9 @@ class ControllerService(ConnectionServiceMixin):
                 updated=self.command_candidate(updated,operation,transport,client)
                 atomic_save(self.state_dir / "settings.json", updated)
                 self.settings = updated
+                # The next night is planned now, so both screens show it at once.
+                self.refresh_weekly_window()
+                self.refresh_smart_plan(force=True, cause="weeklyRoutineChanged")
                 return {"storedOnly": True, **self.mode_info(),**self.shared_state(client)}
         if operation in ("get_snapshot", "charge_now", "pause", "resume", "end"):
             if self.active_connection_mode == 'tesla':
@@ -569,6 +739,14 @@ class ControllerService(ConnectionServiceMixin):
                     raise ValueError('Send this charging action without extra fields.')
                 if operation == 'get_snapshot':
                     return self.tesla_snapshot()
+                if (operation == 'resume' and self._tesla_routine() is not None
+                        and smart_plan_enabled(self.settings, self.clock().astimezone(timezone.utc))):
+                    # As on the virtual car, Resume hands charging back to the price plan; the routine starts the
+                    # car when the plan says so, instead of starting it now only to stop it a minute later.
+                    async with self._connection_lock:
+                        await self._connection_event(operation, transport, client, hold='resume')
+                    await self.follow_tesla_routine()
+                    return {**self.tesla_snapshot(), **self.shared_state(client), 'warning': None}
                 async with self._connection_lock:
                     name = 'charge_start' if operation in ('charge_now','resume') else 'charge_stop'
                     return await self.tesla_command({'command':name},transport,client,operation)

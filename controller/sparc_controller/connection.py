@@ -137,7 +137,8 @@ def view(settings, runtime=None, now=None):
     tesla = {'configured':tesla_state.get('configured') is True, 'authorized':tesla_state.get('authorized') is True,
              'status':tesla_state.get('status','not_configured'), 'vehicleName':tesla_state.get('vehicleName'),
              'error':tesla_state.get('error'), 'commandsReady':tesla_state.get('commandsReady') is True}
-    for key in ('vehicles','vehicleId','accounts','accountId','keyPairingURL','chargeState'):
+    # permissions (may SPARC read the car's location / wake it?) and homeSet feed the app's Waking and Location rows.
+    for key in ('vehicles','vehicleId','accounts','accountId','keyPairingURL','chargeState','keyPaired','permissions','homeSet'):
         if key in tesla_state:
             tesla[key] = deepcopy(tesla_state[key])
     if isinstance(tesla.get('chargeState'),dict):

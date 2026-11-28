@@ -7,7 +7,7 @@
   let state = null, received = 0, draft = null, dirty = false, carDirty = false, busy = false;
   let teslaReturnURL = null;
   const label = (mode) => ({virtual:'Virtual Car',tesla:'Tesla Car',smart_plug:'Smart Plug'})[mode] || 'Virtual Car';
-  const message = (text) => { $('connection-message').textContent = text; $('tesla-live-message').textContent = text; };
+  const message = (text) => { $('connection-message').textContent = text; };
   const isFresh = () => state && performance.now() - received < 15000;
   const carSource = () => draft && (draft.mode === 'virtual' || (draft.mode === 'smart_plug' && draft.smartPlug.vehicleSource === 'virtual'));
   const teslaSource = () => draft && (draft.mode === 'tesla' || (draft.mode === 'smart_plug' && draft.smartPlug.vehicleSource === 'tesla'));
@@ -29,31 +29,17 @@
   }
   function render() {
     if (!state) return;
-    const model = state.virtual.model;
-    const modelName = {cybertruck:'Cybertruck',model_x:'Model X',model_3:'Model 3'}[model] || 'Virtual Car';
-    $('vehicle-image').hidden = model !== 'cybertruck';
-    $('vehicle-generic').hidden = model === 'cybertruck';
-    document.querySelector('.lightbar').hidden = model !== 'cybertruck';
-    $('vehicle-generic-name').textContent = modelName;
-    $('vehicle-generic').setAttribute('aria-label','Virtual '+modelName);
+    // The Charge screen draws the car that charges, in the same design for the Tesla and the virtual car.
+    // An SVG ignores .hidden, so the attribute is set.
+    drawCar(carShown(state));
     $('connection-current').textContent = 'Current charging: '+label(state.activeMode || 'virtual');
     $('connection-summary').textContent = 'Saved setup: '+label(state.mode)+' · '+(state.smartPlug.verified ? 'Shelly verified' : 'Shelly not connected')+' · '+(state.tesla.authorized ? 'Tesla authorized' : 'Tesla not authorized');
-    const activeTesla = state.activeMode === 'tesla', live = state.tesla.chargeState;
-    $('view-charge').classList.toggle('is-tesla', activeTesla);
-    $('tesla-charge').hidden = !activeTesla;
-    $('view-schedule').classList.toggle('is-tesla', activeTesla);
-    let note = $('tesla-schedule-note');
-    if (!note) { note = document.createElement('p'); note.id = 'tesla-schedule-note'; note.className = 'tile tesla-schedule-note'; note.textContent = 'Tesla charging is manual. The virtual nightly test is paused. Use Charge to start or stop your Tesla.'; $('view-schedule').prepend(note); }
-    note.hidden = !activeTesla;
-    $('tesla-live-name').textContent = state.tesla.vehicleName || 'Tesla';
-    $('tesla-live-status').textContent = live ? `${live.stale ? 'Older reading' : 'Vehicle reading'} · ${live.state} · ${new Date(live.updatedAt).toLocaleTimeString()}` : 'Refresh to read your car.';
-    $('tesla-live-battery').textContent = live && Number.isFinite(live.batteryPercent) ? `${live.batteryPercent}%` : '—';
-    $('tesla-live-power').textContent = live && !live.stale && Number.isFinite(live.powerKW) ? `${live.powerKW} kW · ${live.pluggedIn ? 'Plugged in' : 'Unplugged'}` : 'Current power unavailable · refresh the car';
-    for (const button of document.querySelectorAll('[data-tesla-command]')) button.disabled = busy || !isFresh() || !activeTesla || !state.tesla.commandsReady;
+    const activeTesla = state.activeMode === 'tesla';
+    for (const button of document.querySelectorAll('[data-tesla-command]')) button.disabled = busy || !isFresh() || !activeTesla || !keyReady(state.tesla);
     for (const button of document.querySelectorAll('[data-tesla-refresh]')) button.disabled = busy || !isFresh() || !state.tesla.authorized;
     if (!draft || dialog.hidden) return;
     $('connection-title').textContent = label(draft.mode);
-    $('connection-active').textContent = 'Current charging: '+label(state.activeMode || 'virtual')+(activeTesla ? ' · manual controls' : ' · virtual test');
+    $('connection-active').textContent = 'Current charging: '+label(state.activeMode || 'virtual')+(activeTesla ? ' · runs your nightly routine' : ' · virtual test');
     for (const button of $('connection-modes').querySelectorAll('button')) button.classList.toggle('active', button.dataset.mode === draft.mode);
     $('connection-plug-section').hidden = draft.mode !== 'smart_plug';
     $('connection-virtual-section').hidden = !carSource();
@@ -67,7 +53,7 @@
     if (tesla.error) $('connection-tesla-status').textContent += ' · '+tesla.error;
     const charge = tesla.chargeState;
     $('connection-tesla-charge').textContent = charge ? `${charge.batteryPercent}% · ${charge.pluggedIn ? 'plugged in' : 'unplugged'} · ${charge.powerKW} kW · ${charge.stale ? 'Older reading' : 'Read'} ${new Date(charge.updatedAt).toLocaleTimeString()}` : 'Vehicle charging data has not been read yet.';
-    $('connection-tesla-key-hint').textContent = tesla.commandsReady ? 'Vehicle key and signed charging connection are ready.' : 'Real charging commands also require pairing the SPARC vehicle key in Tesla and a ready signed connection.';
+    $('connection-tesla-key-hint').textContent = tesla.commandsReady ? 'Vehicle key and signed charging connection are ready.' : tesla.keyPaired === true ? 'SPARC’s vehicle key is approved. Each command checks it with Tesla again.' : 'Real charging commands also require pairing the SPARC vehicle key in Tesla and a ready signed connection.';
     const list = $('connection-tesla-vehicle');
     const chosen = list.value;
     list.replaceChildren(new Option('Choose a vehicle',''));
@@ -84,12 +70,52 @@
     $('connection-tesla-select').disabled = locked || !tesla.authorized;
     $('connection-tesla-disconnect').disabled = locked || !tesla.authorized;
     $('connection-tesla-key').disabled = locked || !tesla.keyPairingURL;
-    $('connection-tesla-activate').disabled = locked || !tesla.commandsReady || !charge || charge.stale || activeTesla;
+    $('connection-tesla-activate').disabled = locked || !keyReady(tesla) || !charge || charge.stale || activeTesla;
     $('connection-virtual-activate').disabled = locked || !activeTesla;
-    for (const button of dialog.querySelectorAll('[data-tesla-command]')) button.disabled = locked || !activeTesla || !tesla.commandsReady;
+    for (const button of dialog.querySelectorAll('[data-tesla-command]')) button.disabled = locked || !activeTesla || !keyReady(tesla);
     for (const field of [$('connection-virtual-battery'),$('connection-virtual-plugged')]) field.disabled = locked || activeTesla;
     if (!isFresh()) message('Reconnect to the Pi before applying changes.');
   }
+  // commandsReady lapses five minutes after each check; Tesla's last answer about the key does not.
+  // The Pi checks the key again before activating Tesla and before every command.
+  // Which picture and name the Charge screen shows. A Tesla's model comes from its reported type, else its VIN.
+  const LOOKS = {models:'S',modelx:'X',model3:'3',modely:'Y',cybertruck:'C',lychee:'S',tamarind:'X'};
+  const TESLA_NAMES = {S:'Model S',X:'Model X','3':'Model 3',Y:'Model Y',C:'Cybertruck'};
+  function carShown(s) {
+    if (s.activeMode === 'tesla') {
+      const t = s.tesla || {}, car = (Array.isArray(t.vehicles) ? t.vehicles : []).find(v => String(v.id) === String(t.vehicleId)) || {};
+      const type = String((car.look || {}).carType || '').toLowerCase();
+      const letter = LOOKS[type] || (typeof car.vin === 'string' && car.vin.length === 17 ? car.vin[3] : '');
+      const name = TESLA_NAMES[letter] || 'Tesla';
+      // Tesla's own picture of this car, as on the iPhone; a Cybertruck keeps SPARC's art.
+      const render = window.TeslaRender ? window.TeslaRender.urls(car) : [];
+      return {truck: letter === 'C', name, label: t.vehicleName || car.displayName || name, render};
+    }
+    const name = {cybertruck:'Cybertruck',model_x:'Model X',model_3:'Model 3'}[(s.virtual || {}).model] || 'Virtual Car';
+    return {truck: (s.virtual || {}).model === 'cybertruck', name, label: 'Virtual ' + name};
+  }
+  // Tesla's picture replaces the outline once it has loaded (straight away when the Pi screen kept it).
+  let renderKey = '', renderSrc = null;
+  function drawCar(car) {
+    const key = (car.render || []).join('|');
+    if (key !== renderKey) { renderKey = key; renderSrc = null; }
+    if (key && !renderSrc && window.TeslaRender) {
+      window.TeslaRender.load(car.render).then((src) => {
+        if (src && renderKey === key && renderSrc !== src) { renderSrc = src; drawCar(car); }
+      });
+    }
+    const picture = !!(key && renderSrc), photo = $('vehicle-render');
+    if (picture && photo.getAttribute('src') !== renderSrc) photo.src = renderSrc;
+    photo.hidden = !picture;
+    photo.alt = car.label;
+    $('vehicle-image').hidden = !car.truck || picture;
+    $('vehicle-image').alt = car.label;
+    $('vehicle-generic').toggleAttribute('hidden', car.truck || picture);
+    document.querySelector('.truck .lightbar').toggleAttribute('hidden', !car.truck || picture);
+    $('vehicle-generic-name').textContent = car.name;
+    $('vehicle-generic').setAttribute('aria-label', car.label);
+  }
+  function keyReady(tesla) { return !!tesla && (tesla.commandsReady === true || tesla.keyPaired === true); }
   async function send(path, body) {
     if (busy || !isFresh()) return null;
     busy = true; render();

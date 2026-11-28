@@ -53,7 +53,7 @@ const SavingsFormat = (() => {
   const hmFmt = new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'long' });
   const DAYS = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const CHIP = { charging: 'Charging', waiting: 'Waiting', paused: 'Paused', complete: 'Ready', unplugged: 'Not plugged in', none: 'No car', loading: 'Connecting' };
+  const CHIP = { charging: 'Charging', waiting: 'Waiting', paused: 'Paused', complete: 'Ready', unplugged: 'Not plugged in', offline: 'Asleep', none: 'No car', loading: 'Connecting' };
 
   let data = null;
   let fetchedAt = 0;
@@ -135,6 +135,18 @@ const SavingsFormat = (() => {
   const hasGoal = () => !!(data && (data.trip || (data.weekly.enabled && data.weekly.days.length)));
   const skipped = () => !!(data && data.manual && data.manual.state === 'waiting');
   const demoOn = () => !!(data && data.snapshot && data.snapshot.virtualCar === true);
+  // The routine runs the real Tesla exactly as it runs the virtual car; only the battery is the car's own.
+  const teslaOn = () => !!(data && data.connections && data.connections.activeMode === 'tesla');
+  const routineCar = () => demoOn() || teslaOn();
+  // Until the Tesla has answered once, the Pi has no battery for it: show a dash, never 0%.
+  const teslaUnread = () => teslaOn() && !((data.connections.tesla || {}).chargeState);
+  const batteryNow = () => {
+    if (teslaUnread()) return '—';
+    const value = snapshot() && snapshot().batteryPercent;
+    return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(value)}%` : '—';
+  };
+  // A Tesla routine keeps the virtual car's saved starting battery, kept below the new target.
+  const startBelow = (initial, target) => teslaOn() ? Math.min(initial, target - 1) : initial;
 
   async function poll() {
     try {
@@ -209,12 +221,13 @@ const SavingsFormat = (() => {
     setText('night-start', minutesLabel(night.startMinutes));
     setText('night-ready', minutesLabel(night.departureMinutes));
     setText('night-target', `${night.targetPercent}%`);
-    setText('night-initial', `${night.initialBatteryPercent}%`);
+    setText('night-initial-cap', teslaOn() ? 'Battery now' : 'Starting test battery');
+    setText('night-initial', teslaOn() ? batteryNow() : `${night.initialBatteryPercent}%`);
     setText('night-sleep', `${night.screenSleepMinutes} min`);
     const day = night.dayOffset < 0 ? 'Last night' : night.dayOffset === 1 ? 'Tomorrow' : 'Tonight';
     setText('night-summary', `${day} · ${minutesLabel(night.startMinutes)} → ${minutesLabel(night.departureMinutes)} · Chicago time`);
-    const locked = busy || failures >= 2 || !demoOn();
-    const started = Date.now() >= Date.parse(data.overnight.start) || (snapshot() && snapshot().energyKWh > 0);
+    const locked = busy || failures >= 2 || !routineCar();
+    const started = teslaOn() || Date.now() >= Date.parse(data.overnight.start) || (snapshot() && snapshot().energyKWh > 0);
     for (const field of ['start', 'ready', 'target', 'initial', 'sleep']) {
       for (const direction of ['less', 'more']) $(`night-${field}-${direction}`).disabled = locked || (field === 'initial' && started);
     }
@@ -224,7 +237,9 @@ const SavingsFormat = (() => {
     }
     $('night-save').disabled = locked || !nightDirty;
     $('night-undo').hidden = !nightDirty;
-    setText('night-hint', data.campaign ? 'Only this night · edit Nightly routine above to change the remaining nights.' : started ? 'Starting battery is locked after charging starts. Times and target can still change.'
+    setText('night-hint', data.campaign ? 'Only this night · edit Nightly routine above to change the remaining nights.'
+      : teslaOn() ? (nightDirty ? 'Unsaved changes · tap Save changes to apply' : `Saved · real ComEd prices · ${(snapshot() && snapshot().vehicleName) || 'your Tesla'} · logs recording`)
+      : started ? 'Starting battery is locked after charging starts. Times and target can still change.'
       : nightDirty ? 'Unsaved changes · tap Save changes to apply' : data.overnight.strategy === 'day_ahead_live' ? 'Saved · day-ahead + live prices · replans every 5 minutes · logs recording' : 'Saved · real ComEd prices · simulated car · logs recording');
   }
 
@@ -282,7 +297,8 @@ const SavingsFormat = (() => {
     setText('campaign-start', minutesLabel(campaign.startMinutes));
     setText('campaign-ready', minutesLabel(campaign.departureMinutes));
     setText('campaign-target', `${campaign.targetBatteryPercent}%`);
-    setText('campaign-initial', `${campaign.initialBatteryPercent}%`);
+    setText('campaign-initial-cap', teslaOn() ? 'Battery now' : 'Starting test battery');
+    setText('campaign-initial', teslaOn() ? batteryNow() : `${campaign.initialBatteryPercent}%`);
     setText('campaign-date', dateLabel(campaign.startDate));
     setText('campaign-nights', String(campaign.nights));
     setText('campaign-sleep', `${campaign.screenSleepMinutes} min`);
@@ -293,12 +309,14 @@ const SavingsFormat = (() => {
     toggle.setAttribute('aria-checked', String(campaign.enabled));
     toggle.disabled = locked;
     for (const button of $('campaign-card').querySelectorAll('.round')) button.disabled = locked;
+    $('campaign-initial-less').disabled = $('campaign-initial-more').disabled = locked || teslaOn();
     $('campaign-save').disabled = locked || !campaignDirty || !SavingsFormat.validCampaign(campaign);
     $('campaign-undo').hidden = !campaignDirty;
     setText('campaign-undo', 'Undo');
     setText('campaign-hint', campaignDirty ? 'Unsaved changes · Save routine applies your values. Latest saved command wins.'
+      : teslaOn() ? `Latest saved command wins. SPARC starts and stops ${(snapshot() && snapshot().vehicleName) || 'your Tesla'} on this routine, only at home and plugged in.`
       : 'Latest saved command wins. Other phones update automatically. Starting battery changes apply to future nights after a night starts.');
-    setText('savings-routine', `${saved.enabled ? 'Every night' : 'Paused'} · ${minutesLabel(saved.startMinutes)} → ${minutesLabel(saved.departureMinutes)} · ${saved.initialBatteryPercent}% → ${saved.targetBatteryPercent}% · ${saved.nights} nights`);
+    setText('savings-routine', `${saved.enabled ? 'Every night' : 'Paused'} · ${minutesLabel(saved.startMinutes)} → ${minutesLabel(saved.departureMinutes)} · ${teslaOn() ? '' : `${saved.initialBatteryPercent}% → `}${saved.targetBatteryPercent}% · ${saved.nights} nights`);
   }
 
   function editCampaign(change) {
@@ -522,17 +540,19 @@ const SavingsFormat = (() => {
       $('meter-target').style.left = `${s.targetPercent}%`;
       setText('meter-caption', state === 'complete' ? `${s.targetPercent}% and ready to go` : state === 'charging' ? `Charging to ${s.targetPercent}%` : `Target ${s.targetPercent}%`);
       setText('kw', s.powerKW.toFixed(1));
-      setText('power-caption', state === 'charging' ? (s.virtualCar ? 'Simulated charging power' : 'Live from the charger') : state === 'paused' ? 'Paused · 0 kW' : 'Not drawing power');
+      setText('power-caption', state === 'charging' ? (s.virtualCar ? 'Simulated charging power' : s.source === 'TeslaFleetAPI' ? 'Live from your Tesla' : 'Live from the charger') : state === 'paused' ? 'Paused · 0 kW' : 'Not drawing power');
       setText('left-label', `To ${s.targetPercent}%`);
-      setText('left', state === 'complete' ? 'Done' : duration(s.remainingMinutes));
+      setText('left', state === 'complete' ? 'Done' : teslaUnread() ? '—' : duration(s.remainingMinutes));
       if (skipped() && state === 'waiting') {
         setText('eta-label', 'Schedule');
         setText('eta', 'Skipped');
         setText('eta-caption', data.manual.until ? `Back after ${timeLabel(data.manual.until)}` : 'Charge now still works');
       } else if (hasGoal()) {
         setText('eta-label', 'Ready by');
-        setText('eta', timeLabel(data.overnight ? data.overnight.departure : s.readyBy));
-        setText('eta-caption', `Leave ${relativeDay(new Date(Date.parse(s.readyBy) + 30 * 60000))} ${timeLabel(Date.parse(s.readyBy) + 30 * 60000)}`);
+        // Ready 30 minutes before you leave (a campaign night is ready at its deadline).
+        const leave = data.overnight ? Date.parse(data.overnight.departure) : Date.parse(s.readyBy) + 30 * 60000;
+        setText('eta', timeLabel(s.readyBy));
+        setText('eta-caption', `Leave ${relativeDay(new Date(leave))} ${timeLabel(leave)}`);
       } else {
         setText('eta-label', 'Schedule');
         setText('eta', 'Off');
@@ -554,6 +574,11 @@ const SavingsFormat = (() => {
   function heading(s, state) {
     if (state === 'loading') return ['Connecting to SPARC', 'One moment.'];
     if (state === 'unplugged' || !s) return ['Plug in to charge', 'Your schedule is saved and ready.'];
+    // A real car can be asleep: its last reading shows, and the routine still runs it.
+    if (state === 'offline') return [`${s.vehicleName || 'Your car'} is asleep`, s.routineIssue
+      || (teslaUnread() ? 'No reading from it yet · open the Tesla app to wake it' : `Last reading ${timeLabel(s.updatedAt)} · your schedule still runs`)];
+    // The routine tried and the car refused (away from home, asleep, at its own limit): say why.
+    if (s.routineIssue && state !== 'charging') return [state === 'complete' ? 'Your charge is complete' : 'Your routine is waiting', s.routineIssue];
     if (s.smartCharging && !data.manual && data.optimizer) {
       const plan = data.optimizer;
       if (state === 'charging') return ['Smart charging', `Following the price plan · ${duration(s.remainingMinutes)} of charging left`];
@@ -590,7 +615,7 @@ const SavingsFormat = (() => {
       case 'charging': main = ['pause', 'Pause', 'i-pause', '']; alt = end; break;
       case 'paused': main = ['resume', 'Resume', 'i-play', 'go']; alt = end; break;
       case 'complete': main = [null, 'Ready to go', 'i-check', 'done']; break;
-      case 'waiting': main = ['charge_now', 'Charge now', 'i-bolt', 'cta invite']; break;
+      case 'waiting': case 'offline': main = ['charge_now', 'Charge now', 'i-bolt', 'cta invite']; break;
       case 'unplugged': main = [null, 'Plug in to charge', 'i-plug', 'cta']; break;
       default: main = [null, 'Charge now', 'i-bolt', 'cta'];
     }
@@ -856,7 +881,7 @@ const SavingsFormat = (() => {
     const step = lastFrame ? Math.min(1, (now - lastFrame) / 1000) : 0;
     lastFrame = now;
     const s = snapshot();
-    if (s) {
+    if (s && !teslaUnread()) {
       const seconds = (now - fetchedAt) / 1000;
       const charging = carState() === 'charging';
       let battery = data.batteryPercent != null ? data.batteryPercent : s.batteryPercent;
@@ -871,13 +896,18 @@ const SavingsFormat = (() => {
       if (texts.get('fill') !== fill) { texts.set('fill', fill); $('meter-fill').style.width = fill; }
       const extra = charging ? seconds * s.powerKW / 3600 : 0;
       setText('added', (s.energyKWh + extra).toFixed(charging ? 3 : 2));
-      setText('cost', s.costAvailable === false ? '—' : money(s.estimatedCost + (s.rateAvailable === false ? 0 : extra * s.currentRateCents / 100)));
+      // Energy charged while the Pi had no electricity prices never hides the known cost: it shows as "$4.12+".
+      const unpriced = s.costAvailable === false;
+      const estimate = s.estimatedCost + (s.rateAvailable === false ? 0 : extra * s.currentRateCents / 100);
+      setText('cost', unpriced ? (s.estimatedCost > 0 ? `${money(estimate)}+` : '—') : money(estimate));
+      if ($('cost-label')) setText('cost-label', unpriced ? 'Cost · some hours unpriced' : 'Energy cost estimate');
     } else if (data) {
       setText('soc-int', '--');
       setText('soc-dec', '');
       setText('amb-soc', '--%');
       setText('added', '—');
       setText('cost', '—');
+      if ($('cost-label')) setText('cost-label', 'Energy cost estimate');
       if (texts.get('fill') !== '0%') { texts.set('fill', '0%'); $('meter-fill').style.width = '0%'; }
     }
     requestAnimationFrame(frame);
@@ -1011,7 +1041,7 @@ const SavingsFormat = (() => {
   const nightChanges = {
     start: (delta) => { night.startMinutes = wrap(night.startMinutes + delta * 15); },
     ready: (delta) => { night.departureMinutes = wrap(night.departureMinutes + delta * 15); },
-    target: (delta) => { night.targetPercent = Math.max(50, Math.min(100, night.targetPercent + delta * 5)); },
+    target: (delta) => { night.targetPercent = Math.max(50, Math.min(100, night.targetPercent + delta * 5)); night.initialBatteryPercent = startBelow(night.initialBatteryPercent, night.targetPercent); },
     initial: (delta) => { night.initialBatteryPercent = Math.max(0, Math.min(95, night.initialBatteryPercent + delta * 5)); },
     sleep: (delta) => { night.screenSleepMinutes = Math.max(1, Math.min(120, night.screenSleepMinutes + delta * 5)); }
   };
@@ -1029,7 +1059,10 @@ const SavingsFormat = (() => {
   const campaignChanges = {
     start: (delta) => { campaign.startMinutes = wrap(campaign.startMinutes + delta * 15); },
     ready: (delta) => { campaign.departureMinutes = wrap(campaign.departureMinutes + delta * 15); },
-    target: (delta) => { campaign.targetBatteryPercent = Math.max(50, campaign.initialBatteryPercent + 1, Math.min(100, campaign.targetBatteryPercent + delta * 5)); },
+    target: (delta) => {
+      campaign.targetBatteryPercent = Math.max(50, teslaOn() ? 0 : campaign.initialBatteryPercent + 1, Math.min(100, campaign.targetBatteryPercent + delta * 5));
+      campaign.initialBatteryPercent = startBelow(campaign.initialBatteryPercent, campaign.targetBatteryPercent);
+    },
     initial: (delta) => { campaign.initialBatteryPercent = Math.max(0, Math.min(campaign.targetBatteryPercent - 1, campaign.initialBatteryPercent + delta * 5)); },
     date: (delta) => { campaign.startDate = SavingsFormat.addDays(campaign.startDate, delta); },
     nights: (delta) => { campaign.nights = Math.max(1, Math.min(90, campaign.nights + delta)); },

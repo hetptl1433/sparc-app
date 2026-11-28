@@ -18,14 +18,21 @@ from .pricing import ComEdPricing
 PAGES = Path(__file__).resolve().parents[1] / "display"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/display.css": ("display.css", "text/css; charset=utf-8"),
+          "/pi-fit.css": ("pi-fit.css", "text/css; charset=utf-8"),
           "/display.js": ("display.js", "text/javascript; charset=utf-8"),
           "/combined-savings.js": ("combined-savings.js", "text/javascript; charset=utf-8"),
+          "/charge-panel.js": ("charge-panel.js", "text/javascript; charset=utf-8"),
+          "/schedule-panel.js": ("schedule-panel.js", "text/javascript; charset=utf-8"),
+          "/settings-panel.js": ("settings-panel.js", "text/javascript; charset=utf-8"),
           "/connections.js": ("connections.js", "text/javascript; charset=utf-8"),
+          "/tesla-render.js": ("tesla-render.js", "text/javascript; charset=utf-8"),
           "/qrcode.js": ("qrcode.js", "text/javascript; charset=utf-8"),
           "/truck.webp": ("truck.webp", "image/webp")}
 COMMANDS = ("charge_now", "pause", "resume", "end")
 MAX_BODY = 4096
-POLICY = ("default-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; "
+# Tesla's picture of the active car comes from Tesla's own image service; the framed copy is a data URL.
+POLICY = ("default-src 'self'; img-src 'self' data: https://static-assets.tesla.com; "
+          "style-src 'self' 'unsafe-inline'; base-uri 'none'; "
           "form-action 'none'; frame-ancestors 'none'")
 REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
            413: "Content Too Large", 415: "Unsupported Media Type", 421: "Misdirected Request",
@@ -107,6 +114,7 @@ class DisplayTransport:
         if method == "GET":
             if path == "/healthz": return self.reply(200, {"ok": True})
             if path == "/api/state": return self.reply(200, self.state())
+            if path == "/api/routine-log": return self.reply(200, {"ok": True, "events": self.service.routine_log_view()})
             if path == "/api/savings":
                 try:
                     params=parse_qs(urlsplit(target).query,strict_parsing=True)
@@ -136,7 +144,7 @@ class DisplayTransport:
                 if name not in self.files: self.files[name] = (PAGES / name).read_bytes()
                 return 200, content_type, self.files[name]
             return self.reply(404, {"ok": False, "error": "Not found."})
-        if method != "POST" or path not in ("/api/command", "/api/weekly", "/api/trip", "/api/demo", "/api/overnight", "/api/campaign", "/api/developer", "/api/connections", "/api/connections/activate", "/api/connections/plug/check", "/api/connections/plug/power", "/api/connections/tesla/authorize", "/api/connections/tesla/complete", "/api/connections/tesla/refresh", "/api/connections/tesla/select", "/api/connections/tesla/disconnect", "/api/connections/tesla/command"):
+        if method != "POST" or path not in ("/api/power", "/api/command", "/api/weekly", "/api/trip", "/api/demo", "/api/overnight", "/api/campaign", "/api/developer", "/api/connections", "/api/connections/activate", "/api/connections/plug/check", "/api/connections/plug/power", "/api/connections/tesla/authorize", "/api/connections/tesla/complete", "/api/connections/tesla/refresh", "/api/connections/tesla/select", "/api/connections/tesla/disconnect", "/api/connections/tesla/command", "/api/profile", "/api/reset"):
             return self.reply(405 if path.startswith("/api/") else 404, {"ok": False, "error": "Not found."})
         if headers.get("origin", f"http://127.0.0.1:{self.port}") not in {"http://" + host for host in self.hosts} \
                 or headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
@@ -157,6 +165,19 @@ class DisplayTransport:
         return self.reply(200, {**self.state(), **({'actionResult':result} if result is not None else {})})
 
     async def post(self, path, body):
+        if path == "/api/power":
+            if set(body) != {"action"} or body["action"] not in ("restart", "shutdown"):
+                raise ValueError("Choose Restart or Turn off.")
+            command = "reboot" if body["action"] == "restart" else "poweroff"
+            # Give the local touchscreen time to receive the response. No shell,
+            # caller-supplied command, or new privilege configuration is used.
+            process = await asyncio.create_subprocess_exec(
+                "/usr/bin/systemd-run", "--quiet", "--collect", "--on-active=2s",
+                "/usr/bin/systemctl", command,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            if await process.wait() != 0:
+                raise ValueError("SPARC could not schedule that power action. Try again.")
+            return {"power": body["action"]}
         connection_actions = {'/api/connections':'set_connection_settings',
             '/api/connections/activate':'activate_connection', '/api/connections/tesla/command':'tesla_command',
             '/api/connections/plug/check':'check_smart_plug', '/api/connections/plug/power':'set_smart_plug_power',
@@ -165,6 +186,12 @@ class DisplayTransport:
             '/api/connections/tesla/select':'tesla_select_vehicle', '/api/connections/tesla/disconnect':'tesla_disconnect'}
         if path in connection_actions:
             return await self.service.dispatch(connection_actions[path], body, 'display')
+        if path == "/api/profile":
+            await self.service.dispatch("set_profile", body, "display")
+            return None
+        if path == "/api/reset":
+            await self.service.dispatch("reset_controller", body, "display")
+            return {"reset": True}
         if path == "/api/command":
             if body.get("command") not in COMMANDS:
                 raise ValueError("Choose Charge now, Pause, Resume or End.")

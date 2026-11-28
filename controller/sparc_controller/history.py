@@ -223,6 +223,8 @@ class HistoryStore:
         config, model = settings.get("overnightRun"), settings.get("virtualCarState")
         if settings.get("virtualCarEnabled", True) is not True or not isinstance(config, dict) or not isinstance(model, dict):
             return None
+        if config.get("car") == "tesla":
+            return None  # a Tesla's night: its charges are recorded as Tesla sessions, never as virtual-car nights
         try:
             record = self._base(config)
         except (ValueError, TypeError, KeyError, OverflowError):
