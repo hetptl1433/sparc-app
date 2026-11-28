@@ -1,13 +1,25 @@
 import SwiftUI
 
-/// Keep the approved truck art for that model; other vehicles use an honest
-/// generic silhouette until their own assets are available.
+/// A Tesla shows Tesla's picture of its own model, paint and wheels; a Cybertruck keeps SPARC's approved
+/// truck art; anything else uses an honest generic silhouette.
 struct ControllerVehicleView: View {
     @EnvironmentObject private var store: AppStore
     let charging: Bool
+    /// False where the screen draws its own glow under the car while it charges.
+    var glow = true
     var body: some View {
-        if store.usesCybertruckArtwork {
-            CybertruckView(charging: charging)
+        let renders = store.carRenderURLs
+        if !renders.isEmpty {
+            let model = store.profileTeslaModel?.title ?? store.connections?.virtual.model.title ?? "car"
+            let name = store.displayVehicleName
+            CarRenderView(urls: renders,
+                          accessibilityText: name == model ? "Picture of your \(model)" : "\(name), picture of a \(model)",
+                          charging: charging, glow: glow)
+        } else if store.usesCybertruckArtwork {
+            let tesla = store.profileConnectionMode == .tesla
+            CybertruckView(charging: charging,
+                           name: tesla ? store.displayVehicleName : nil,
+                           standIn: tesla && store.profileTeslaModel != .cybertruck)
         } else {
             ZStack {
                 Color.clear.aspectRatio(1.5, contentMode: .fit)
@@ -29,6 +41,16 @@ struct ControllerVehicleView: View {
 /// The image's light bar is off; only an actual charging state adds illumination.
 struct CybertruckView: View {
     let charging: Bool
+    /// The real car's name when the art shows a connected Tesla.
+    var name: String? = nil
+    /// True when the truck art stands in for a Tesla whose own model can't be told.
+    var standIn = false
+
+    private var label: String {
+        if let name, standIn { return "\(name), shown with Cybertruck art\(charging ? ", charging" : "")" }
+        if let name { return "\(name), Cybertruck\(charging ? ", charging" : "")" }
+        return "Silver Cybertruck, front light \(charging ? "illuminated while charging" : "off")"
+    }
 
     var body: some View {
         Image("Cybertruck")
@@ -37,7 +59,7 @@ struct CybertruckView: View {
             .overlay {
                 if charging { CybertruckLightGlow() }
             }
-            .accessibilityLabel("Silver Cybertruck, front light \(charging ? "illuminated while charging" : "off")")
+            .accessibilityLabel(label)
             .accessibilityIdentifier("cybertruck.model")
     }
 }

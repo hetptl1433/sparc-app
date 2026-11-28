@@ -88,6 +88,22 @@ final class ControllerExchangeGate {
             }
         }, onCancel: { [weak self] in Task { @MainActor in self?.cancel(id) } })
     }
+    /// Once a framed exchange starts, the shared session owns it through the
+    /// final write acknowledgment. A disappearing view can cancel its result,
+    /// but cannot leave half a frame or a late acknowledgment for the next caller.
+    /// The operation supplies its own connection/challenge/response timeouts.
+    func perform<Value: Sendable>(_ operation: @escaping @MainActor @Sendable () async throws -> Value) async throws -> Value {
+        try await acquire()
+        do { try Task.checkCancellation() }
+        catch { release(); throw error }
+        let exchange = Task { @MainActor in
+            defer { self.release() }
+            return try await operation()
+        }
+        let result = await exchange.result
+        try Task.checkCancellation()
+        return try result.get()
+    }
     func release() {
         if waiters.isEmpty { occupied = false }
         else { waiters.removeFirst().1.resume() }
@@ -164,6 +180,16 @@ final class ControllerExchangeGate {
     /// between: that hid the found list behind "Connecting securely" and could switch the
     /// screen to the saved Pi while the owner was choosing another one.
     @Published private(set) var isChoosingController = false
+    /// Like headphones: with a saved Bluetooth box, SPARC keeps a connection request open with iOS whenever the
+    /// link is down. iOS connection requests never expire, so iOS reconnects the moment the box is in range or
+    /// back from a restart, with SPARC open, in the background, or relaunched by iOS (state restoration), and
+    /// opening the app rarely waits for a connection.
+    private var holdingLink = false
+    /// A link SPARC itself just reset; its disconnect callback opens the standing request again.
+    private var reholdAfterDisconnect: UUID?
+    /// The box's link as iOS kept it while SPARC was closed.
+    private var restoredPeripheral: CBPeripheral?
+    static let restoreIdentifier = "com.hetpatel.sparc.controller-link"
 
     init(vault: any ControllerCredentialStore = ControllerVault.shared,
          verifyController: (@Sendable (PairedController) async throws -> Void)? = nil,
@@ -182,9 +208,18 @@ final class ControllerExchangeGate {
         stage = .scanning
         statusMessage = "Preparing to find your nearby controller…"
     }
+    private func makeCentral() -> CBCentralManager {
+        CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier])
+    }
+    /// At launch with a saved Bluetooth box (so Bluetooth permission was already given), connect now rather than on
+    /// the first refresh. Creating the central at launch also lets iOS hand back a link it kept while SPARC was closed.
+    func holdSavedLinkAtLaunch() {
+        guard bluetoothController != nil, central == nil else { return }
+        central = makeCentral()
+    }
     func startScan() {
         prepareForBluetoothSetup()
-        if central == nil { central = CBCentralManager(delegate: self, queue: .main) }
+        if central == nil { central = makeCentral() }
         else if central?.state == .poweredOn { beginScan() }
         else { explainBluetoothState() }
     }
@@ -257,6 +292,7 @@ final class ControllerExchangeGate {
             controllerStatus = status
             statusError = nil
         } catch {
+            guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
             statusError = error.localizedDescription
         }
     }
@@ -271,6 +307,7 @@ final class ControllerExchangeGate {
             wifiNetworks = ControllerWiFiNetwork.list(body)
             if wifiNetworks.isEmpty { wifiNotice = "Your Pi didn't find a password-protected network nearby. Enter the name below." }
         } catch {
+            guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
             wifiNotice = error.localizedDescription
         }
     }
@@ -378,19 +415,26 @@ final class ControllerExchangeGate {
     /// Every operation obtains a fresh boot challenge and never retries a mutation.
     func exchangeBLE(controller: PairedController, operation: String,
                      body: [String: WireValue]) async throws -> [String: WireValue] {
+        // Savings, history and rates are the largest replies; on a Pi that still sends 20-byte notifications
+        // they can need more than 15 seconds, and a timeout there must not look like a lost controller.
         let timeout: UInt64 = (operation.hasPrefix("tesla_") || operation == "activate_connection") ? 45
-            : (["check_smart_plug", "set_smart_plug_power"].contains(operation) ? 30 : 15)
+            : (["get_savings", "get_history", "get_rates"].contains(operation) ? 40
+            : (["check_smart_plug", "set_smart_plug_power"].contains(operation) ? 30 : 15))
         return try await routedExchange(controller: controller, operation: operation, body: body, timeout: timeout)
     }
 
     /// Joining Wi-Fi can take the Pi up to a minute, so callers choose how long to wait.
     private func routedExchange(controller: PairedController, operation: String,
                                 body: [String: WireValue], timeout: UInt64) async throws -> [String: WireValue] {
-        // Polling and a tapped control share one radio link: a control waits for
-        // the in-flight poll instead of failing as busy. Nothing is retried.
-        try await exchangeGate.acquire()
-        defer { exchangeGate.release() }
-        try Task.checkCancellation()
+        // The gate drops canceled queued callers. An active exchange belongs to
+        // this app-wide session, so navigation/scene cancellation cannot drop BLE.
+        try await exchangeGate.perform { [self] in
+            try await sessionExchange(controller: controller, operation: operation, body: body, timeout: timeout)
+        }
+    }
+
+    private func sessionExchange(controller: PairedController, operation: String,
+                                 body: [String: WireValue], timeout: UInt64) async throws -> [String: WireValue] {
         // Covers every automatic path: the app-wide refresh loop, screen refreshes,
         // history, Status and Wi-Fi all reach the radio through here.
         guard !isChoosingController else {
@@ -426,7 +470,9 @@ final class ControllerExchangeGate {
            infoCharacteristic != nil, writeCharacteristic != nil, notifyCharacteristic?.isNotifying == true {
             return
         }
-        stopBluetooth()
+        // A standing request (or a link it is still setting up) completes this wait; otherwise start one.
+        let holding = holdingLink && peripheral?.identifier == identifier
+        if !holding { stopBluetooth() }
         let attemptID = UUID()
         connectionAttemptID = attemptID
         reconnectCandidate = controller
@@ -438,10 +484,13 @@ final class ControllerExchangeGate {
                 timeoutTask = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 20_000_000_000)
                     guard !Task.isCancelled else { return }
-                    self?.connectionFailed(ControllerConnectionError.timeout)
+                    self?.connectionWaitEnded(ControllerConnectionError.timeout)
                 }
-                if central == nil { central = CBCentralManager(delegate: self, queue: .main) }
-                else if central?.state == .poweredOn { beginSavedConnection() }
+                if central == nil { central = makeCentral() }
+                else if central?.state == .poweredOn {
+                    if !holding { beginSavedConnection() }
+                    else if let peripheral, peripheral.state == .disconnected { central?.connect(peripheral) }
+                }
                 else if central?.state != .unknown && central?.state != .resetting {
                     connectionFailed(ControllerConnectionError.unavailable("Bluetooth is unavailable. Turn it on and allow SPARC access in iPhone Settings."))
                 }
@@ -449,9 +498,44 @@ final class ControllerExchangeGate {
         }, onCancel: { [weak self] in
             Task { @MainActor in
                 guard self?.connectionAttemptID == attemptID else { return }
-                self?.connectionFailed(ControllerConnectionError.cancelled)
+                self?.connectionWaitEnded(ControllerConnectionError.cancelled)
             }
         })
+    }
+
+    /// A request stops waiting for the link. If the box is out of range or restarting, the standing request stays
+    /// open so the link returns by itself; a link that connected but never finished setting up is reset instead.
+    private func connectionWaitEnded(_ error: Error) {
+        guard holdingLink, let peripheral, peripheral.state != .connected else { connectionFailed(error); return }
+        timeoutTask?.cancel(); timeoutTask = nil
+        let waiter = connectionWaiter; connectionWaiter = nil; connectionAttemptID = nil
+        if stage == .connecting { stage = .idle }
+        waiter?.resume(throwing: error)
+    }
+
+    /// Opens (or keeps) the standing connection request for the saved Bluetooth box. Never during setup or a search,
+    /// and never in place of another box's link.
+    private func holdSavedLink(_ known: CBPeripheral? = nil) {
+        guard let saved = bluetoothController, let id = saved.bluetoothPeripheralID.flatMap(UUID.init(uuidString:)),
+              let central, central.state == .poweredOn, !wantsScan, !isChoosingController, pendingController == nil else { return }
+        if let current = peripheral {
+            if current.identifier == id { holdingLink = true }
+            return
+        }
+        guard let candidate = known?.identifier == id ? known : central.retrievePeripherals(withIdentifiers: [id]).first else { return }
+        peripheral = candidate; candidate.delegate = self; connectedDeviceName = saved.deviceName
+        reconnectCandidate = saved; holdingLink = true
+        infoCharacteristic = nil; writeCharacteristic = nil; notifyCharacteristic = nil; info = nil; codec = nil
+        receiveBuffer = ControllerNotificationStream()
+        switch candidate.state {
+        case .connected: candidate.discoverServices([Self.serviceUUID])
+        case .connecting: break
+        default: central.connect(candidate)
+        }
+    }
+
+    private func isSavedBluetooth(_ peripheral: CBPeripheral) -> Bool {
+        bluetoothController?.bluetoothPeripheralID.flatMap(UUID.init(uuidString:)) == peripheral.identifier
     }
 
     private func beginSavedConnection() {
@@ -470,11 +554,12 @@ final class ControllerExchangeGate {
         peripheral = candidate
         candidate.delegate = self
         connectedDeviceName = reconnectCandidate?.deviceName
+        holdingLink = true
         central?.connect(candidate)
     }
     private func readFreshChallenge() async throws -> ControllerInfo {
         guard let peripheral, peripheral.state == .connected, let infoCharacteristic else {
-            throw ControllerConnectionError.unavailable("Your Bluetooth controller disconnected. Bring it nearby and reconnect.")
+            throw ControllerConnectionError.disconnected
         }
         let attemptID = UUID()
         challengeAttemptID = attemptID
@@ -498,16 +583,21 @@ final class ControllerExchangeGate {
     }
 
     func cancel() {
+        let stopping = peripheral
         exchangeGate.cancelQueued()
         generation &+= 1; pendingController = nil; isWorking = false; errorMessage = nil
         isChoosingController = false
         timeoutTask?.cancel(); timeoutTask = nil; wantsScan = false; central?.stopScan()
         failPending(ControllerConnectionError.cancelled)
         stopBluetooth()
+        // Leaving a search or setup never leaves the saved box disconnected: once this link closes it is asked for
+        // again, unless a new search has started or the pairing was removed by then.
+        if let stopping, isSavedBluetooth(stopping) { reholdAfterDisconnect = stopping.identifier }
         stage = .idle
         statusMessage = savedController == nil ? "Connect your controller to your home network, or scan nearby using Bluetooth." : "Your saved pairing is available. Reconnect nearby over Bluetooth or use your saved home-network connection."
     }
     private func stopBluetooth() {
+        holdingLink = false; reholdAfterDisconnect = nil
         timeoutTask?.cancel(); timeoutTask = nil; wantsScan = false; central?.stopScan()
         failConnectionWaiters(ControllerConnectionError.cancelled)
         let previous = peripheral
@@ -536,14 +626,15 @@ final class ControllerExchangeGate {
         chunks = stride(from: 0, to: framed.count, by: mtu).map { Data(framed[$0..<min($0+mtu, framed.count)]) }
         pendingID = id
         pendingResponse = nil; writeInFlight = false
+        #if DEBUG
+        timing = (operation, framed.count, 0, ProcessInfo.processInfo.systemUptime)
+        #endif
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 pending = continuation
-                timeoutTask?.cancel()
-                timeoutTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: timeout * 1_000_000_000)
-                    guard !Task.isCancelled else { return }; self?.failPending(ControllerConnectionError.timeout, disconnect: true)
-                }
+                let started = ProcessInfo.processInfo.systemUptime
+                lastReplyChunkAt = started
+                armReplyTimeout(after: Double(timeout), quietLimit: Double(timeout), started: started, id: id)
                 if let first = chunks.first {
                     chunks.removeFirst(); writeInFlight = true
                     peripheral.writeValue(first, for: characteristic, type: .withResponse)
@@ -552,11 +643,47 @@ final class ControllerExchangeGate {
         }, onCancel: { [weak self] in Task { @MainActor in guard self?.pendingID == id else { return }; self?.failPending(ControllerConnectionError.cancelled, disconnect: true) } })
     }
     private var infoReceivedAt: Double = 0
+    private var consecutiveTimeouts = 0
+    /// When the last piece of the current reply arrived.
+    private var lastReplyChunkAt: Double = 0
+    /// However slowly a reply arrives, no request waits longer than this.
+    static let longestReply: Double = 60
+
+    /// The wait counts from the last piece received: a large reply still arriving over a slow Bluetooth link
+    /// is not a lost link. Silence for `quietLimit` seconds, or `longestReply` in all, ends the request.
+    private func armReplyTimeout(after delay: Double, quietLimit: Double, started: Double, id: String) {
+        timeoutTask?.cancel()
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.05, delay) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.pendingID == id else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let quiet = now - self.lastReplyChunkAt
+            if quiet < quietLimit, now - started < Self.longestReply {
+                self.armReplyTimeout(after: min(quietLimit - quiet, Self.longestReply - (now - started)),
+                                     quietLimit: quietLimit, started: started, id: id)
+                return
+            }
+            // One slow reply is not a lost link: keep it (and the framing of any late reply, which the
+            // next request ignores by ID). Reconnecting costs seconds, so drop it only on a second
+            // timeout in a row or when Core Bluetooth no longer reports it connected.
+            self.consecutiveTimeouts += 1
+            let dead = self.consecutiveTimeouts >= 2 || self.peripheral?.state != .connected
+            self.failPending(ControllerConnectionError.timeout, disconnect: dead)
+        }
+    }
     private func failPending(_ error: Error, disconnect: Bool = false) {
         timeoutTask?.cancel(); timeoutTask = nil; chunks = []; pendingID = nil
         pendingResponse = nil; writeInFlight = false
         let continuation = pending; pending = nil; continuation?.resume(throwing: error)
-        if disconnect, let peripheral { central?.cancelPeripheralConnection(peripheral); self.peripheral = nil; connectedDeviceName = nil; stage = .idle }
+        if disconnect, let peripheral {
+            consecutiveTimeouts = 0
+            // A fresh link for the saved box is asked for again once this one has closed.
+            holdingLink = false
+            if isSavedBluetooth(peripheral) { reholdAfterDisconnect = peripheral.identifier }
+            central?.cancelPeripheralConnection(peripheral); self.peripheral = nil; connectedDeviceName = nil; stage = .idle
+            // A fresh link starts a fresh notification stream.
+            receiveBuffer = ControllerNotificationStream()
+        }
     }
     private func failConnectionWaiters(_ error: Error) {
         reconnectCandidate = nil; connectionAttemptID = nil; challengeAttemptID = nil
@@ -568,14 +695,26 @@ final class ControllerExchangeGate {
     private func connectionFailed(_ error: Error) {
         failConnectionWaiters(error)
         failPending(error); errorMessage = error.localizedDescription; stage = .idle
-        if let peripheral { central?.cancelPeripheralConnection(peripheral) }
+        holdingLink = false
+        if let peripheral {
+            // A saved box's link that timed out or dropped while being set up is asked for again. A cancel, Bluetooth
+            // turned off, or a box that answers as a different controller is not retried on its own.
+            if Self.isPassing(error), isSavedBluetooth(peripheral) { reholdAfterDisconnect = peripheral.identifier }
+            central?.cancelPeripheralConnection(peripheral)
+        }
         peripheral = nil; connectedDeviceName = nil
+    }
+    private static func isPassing(_ error: Error) -> Bool {
+        switch error as? ControllerConnectionError {
+        case .timeout?, .disconnected?, nil: return true
+        default: return false
+        }
     }
     private func explainBluetoothState() {
         switch central?.state {
-        case .poweredOff: errorMessage = "Turn on Bluetooth in Settings, then scan again."
-        case .unauthorized: errorMessage = "Allow Bluetooth access for SPARC in iPhone Settings."
-        case .unsupported: errorMessage = "Bluetooth is unavailable. Use the controller’s local address and private setup key."
+        case .poweredOff: errorMessage = "Bluetooth is off. Turn it on in Control Center, then search again."
+        case .unauthorized: errorMessage = "SPARC needs Bluetooth to find your box. Allow it in iPhone Settings."
+        case .unsupported: errorMessage = "This device can't use Bluetooth. Tap Other ways to connect."
         case .resetting: statusMessage = "Bluetooth is restarting. Try scanning again in a moment."
         default: statusMessage = "Waiting for Bluetooth…"
         }
@@ -588,10 +727,16 @@ final class ControllerExchangeGate {
             return
         }
         if central.state == .poweredOn {
-            if connectionWaiter != nil { beginSavedConnection() }
+            let restored = restoredPeripheral; restoredPeripheral = nil
+            if connectionWaiter != nil {
+                if let restored, peripheral == nil { holdSavedLink(restored) } else { beginSavedConnection() }
+            }
             else if wantsScan { beginScan() }
+            // Launch, Bluetooth turned back on, or iOS reopened SPARC for its link: keep the saved box connected.
+            else { holdSavedLink(restored) }
         }
         else {
+            holdingLink = false
             // An old central may change state while LAN pairing is running.
             guard wantsScan || peripheral != nil || pending != nil || connectionWaiter != nil else { return }
             central.stopScan()
@@ -614,13 +759,32 @@ final class ControllerExchangeGate {
     }
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { guard self.peripheral?.identifier == peripheral.identifier else { return }; peripheral.discoverServices([Self.serviceUUID]) }
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) { guard self.peripheral?.identifier == peripheral.identifier else { return }; connectionFailed(error ?? ControllerConnectionError.unavailable("Could not connect. Keep your controller nearby and retry.")) }
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        // iOS reopened SPARC in the background for the link it kept; pick it up once Bluetooth reports on.
+        let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        restoredPeripheral = restored.first(where: isSavedBluetooth)
+    }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if self.peripheral == nil, reholdAfterDisconnect == peripheral.identifier {
+            // SPARC reset this link itself; ask for a fresh one after a short pause so a box that is still
+            // starting up is not hammered with connections.
+            reholdAfterDisconnect = nil
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                self?.holdSavedLink(peripheral)
+            }
+            return
+        }
         guard self.peripheral?.identifier == peripheral.identifier else { return }
-        self.peripheral = nil; connectedDeviceName = nil
-        let failure = ControllerConnectionError.unavailable("Bluetooth disconnected. Bring your controller nearby and reconnect.")
+        self.peripheral = nil; connectedDeviceName = nil; holdingLink = false
+        let failure = ControllerConnectionError.disconnected
         failConnectionWaiters(failure)
         failPending(failure)
-        if stage != .ready { stage = .idle; statusMessage = "Controller disconnected. Scan to reconnect." }
+        stage = .idle
+        statusMessage = savedController == nil ? "Controller disconnected. Scan to reconnect."
+            : "Bluetooth disconnected. SPARC will reconnect to your saved controller when it is nearby."
+        // Out of range or the box restarted: iOS reconnects as soon as it can, like headphones.
+        holdSavedLink(peripheral)
     }
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard self.peripheral?.identifier == peripheral.identifier else { return }
@@ -652,7 +816,7 @@ final class ControllerExchangeGate {
             do {
                 guard info?.deviceId == candidate.deviceID, let info else { throw ControllerConnectionError.invalidMessage }
                 codec = try ControllerWireCodec(setupKey: candidate.setupKey, info: info, client: .current)
-                reconnectCandidate = nil; connectionAttemptID = nil
+                reconnectCandidate = nil; connectionAttemptID = nil; holdingLink = false
                 stage = .ready
                 statusMessage = "Your Bluetooth controller is connected."
                 let waiter = connectionWaiter; connectionWaiter = nil
@@ -688,6 +852,10 @@ final class ControllerExchangeGate {
             } catch { connectionFailed(error) }
         } else if characteristic.uuid == Self.notifyUUID {
             // Keep framing the shared stream even while this phone has no request.
+            if pending != nil { lastReplyChunkAt = ProcessInfo.processInfo.systemUptime }
+            #if DEBUG
+            if pending != nil { timing.received += value.count }
+            #endif
             for payload in receiveBuffer.append(value) {
                 guard pending != nil, let pendingID, let codec,
                       let response = try? codec.openResponse(payload),
@@ -714,6 +882,13 @@ final class ControllerExchangeGate {
         guard !writeInFlight, chunks.isEmpty, let response = pendingResponse, let continuation = pending else { return }
         pendingResponse = nil; pending = nil; pendingID = nil
         timeoutTask?.cancel(); timeoutTask = nil
+        consecutiveTimeouts = 0
+        #if DEBUG
+        SPARCTiming.log("ble \(timing.operation) sent=\(timing.sent)B received=\(timing.received)B", since: timing.started)
+        #endif
         continuation.resume(with: response)
     }
+    #if DEBUG
+    private var timing: (operation: String, sent: Int, received: Int, started: TimeInterval) = ("", 0, 0, 0)
+    #endif
 }

@@ -1,5 +1,27 @@
 import Foundation
 
+/// Canceling a screen's read is not evidence that its saved controller went away.
+enum ControllerRequestCancellation {
+    static func contains(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if case ControllerConnectionError.cancelled = error { return true }
+        return (error as? URLError)?.code == .cancelled
+    }
+}
+
+enum ControllerReadRecovery {
+    static func isRecoverable(_ error: Error) -> Bool {
+        if let connection = error as? ControllerConnectionError {
+            switch connection {
+            case .timeout, .disconnected: return true
+            default: return false
+            }
+        }
+        guard let code = (error as? URLError)?.code else { return false }
+        return code == .timedOut || code == .networkConnectionLost
+    }
+}
+
 protocol ControllerClient: Sendable {
     func fetchSnapshot() async throws -> ChargeSnapshot
     func fetchSettings() async throws -> ControllerSettings
@@ -9,6 +31,12 @@ protocol ControllerClient: Sendable {
     func saveWeekly(_ value: WeeklySchedule) async throws
     func saveToday(_ value: TodayOverride?) async throws
     func command(_ command: String) async throws
+    /// Sends a charging command and returns the charging state the Pi replied with, so the app needs no
+    /// second read to show it. nil when the reply carries no state (an older Pi, or a test double).
+    func commandReply(_ command: String) async throws -> ChargeSnapshot?
+    /// True while requests travel over Bluetooth, which moves about a kilobyte a second: the app then
+    /// reads only what is on screen and leaves large reports to the screens that show them.
+    func usesSlowLink() async -> Bool
     func setVirtualCarEnabled(_ enabled: Bool) async throws
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage
     /// One Tesla's own charging history. The virtual car's sessions never appear in it.
@@ -26,6 +54,21 @@ protocol ControllerClient: Sendable {
     func disconnectTesla(accountId: String?) async throws
     func activateConnection(_ mode: ControllerConnectionMode) async throws
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws
+    /// Wake the selected Tesla, or save or forget its home. The Pi replies with its Tesla state, read next.
+    func teslaAction(_ action: TeslaAction) async throws
+    /// Renames the SPARC box; an empty name goes back to "SPARC".
+    func saveProfile(name: String) async throws
+    /// Takes this phone off the Pi's list of phones. The phone then forgets the Pi itself.
+    func forgetThisPhone() async throws
+    /// Erases the owner's settings, car sign-ins and saved phones on the Pi and names it SPARC again. Wi-Fi, pairing and history stay.
+    func resetController() async throws
+}
+
+/// Requests for the box's name, for disconnecting a phone and for resetting the Pi.
+enum ControllerAccountRequest {
+    static let saveProfile = "set_profile", forgetPhone = "forget_client", reset = "reset_controller"
+    static func profileBody(_ name: String) -> [String: WireValue] { ["name": .string(name)] }
+    static let resetBody: [String: WireValue] = ["confirm": .string("reset")]
 }
 
 /// A Pi that holds one Tesla account rejects extra fields, so "remove everything" sends an empty body.
@@ -36,6 +79,8 @@ enum TeslaAccountBody {
 }
 
 extension ControllerClient {
+    func commandReply(_ command: String) async throws -> ChargeSnapshot? { try await self.command(command); return nil }
+    func usesSlowLink() async -> Bool { false }
     func saveSleepWindows(_ value: SleepWindowUpdate) async throws { throw ControllerConnectionError.unavailable("Update the Pi for Apple Calendar schedules.") }
     func fetchCombinedSavings(kind: String) async throws -> CombinedSavingsReport {
         throw ControllerConnectionError.unavailable("Update the Pi for combined savings.")
@@ -48,6 +93,18 @@ extension ControllerClient {
     }
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
         throw ControllerConnectionError.unavailable("Update the controller to send Tesla charging commands.")
+    }
+    func teslaAction(_ action: TeslaAction) async throws {
+        throw ControllerConnectionError.unavailable("Update your SPARC box's software to wake your Tesla or save its home.")
+    }
+    func saveProfile(name: String) async throws {
+        throw ControllerConnectionError.unavailable("Update your SPARC box's software to rename it.")
+    }
+    func forgetThisPhone() async throws {
+        throw ControllerConnectionError.unavailable("Update your SPARC box's software to remove this iPhone from it.")
+    }
+    func resetController() async throws {
+        throw ControllerConnectionError.unavailable("Update your SPARC box's software to reset it from your iPhone.")
     }
     func setSmartPlugPower(on: Bool) async throws { throw ControllerConnectionError.unavailable("Update the controller to control a smart plug.") }
     func saveConnectionSettings(_ value: ConnectionSettingsUpdate) async throws {
@@ -152,9 +209,10 @@ actor LocalControllerClient: ControllerClient {
         let body: [String: WireValue] = try value.map { ["today": .object(try WireValue.dictionary($0))] } ?? ["today": .null]
         _ = try await exchange(operation: "set_today", body: body)
     }
-    func command(_ command: String) async throws {
+    func command(_ command: String) async throws { _ = try await commandReply(command) }
+    func commandReply(_ command: String) async throws -> ChargeSnapshot? {
         guard ["charge_now", "pause", "resume", "end"].contains(command) else { throw ControllerConnectionError.invalidMessage }
-        _ = try await exchange(operation: command)
+        return Self.chargeState(in: try await exchange(operation: command))
     }
     func setVirtualCarEnabled(_ enabled: Bool) async throws {
         _ = try await exchange(operation: "set_virtual_car", body: ["enabled": .bool(enabled)])
@@ -181,6 +239,14 @@ actor LocalControllerClient: ControllerClient {
         _ = try await exchange(operation: "tesla_complete_authorization", body: ["code": .string(code), "state": .string(state)])
     }
     func refreshTesla() async throws { _ = try await exchange(operation: "tesla_refresh") }
+    func teslaAction(_ action: TeslaAction) async throws { _ = try await exchange(operation: action.rawValue) }
+    func saveProfile(name: String) async throws {
+        _ = try await exchange(operation: ControllerAccountRequest.saveProfile, body: ControllerAccountRequest.profileBody(name))
+    }
+    func forgetThisPhone() async throws { _ = try await exchange(operation: ControllerAccountRequest.forgetPhone) }
+    func resetController() async throws {
+        _ = try await exchange(operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
+    }
     func selectTeslaVehicle(_ vehicleId: String) async throws {
         _ = try await exchange(operation: "tesla_select_vehicle", body: ["vehicleId": .string(vehicleId)])
     }
@@ -222,6 +288,14 @@ actor LocalControllerClient: ControllerClient {
     private func decode<T: Decodable>(_ result: [String: WireValue]) throws -> T {
         return try ControllerJSON.decoder.decode(T.self, from: ControllerJSON.encoder.encode(result))
     }
+    /// The charging state a command reply carries, if it is a whole, valid one. Anything else is nil and the
+    /// app reads the state instead: the command itself was already accepted.
+    nonisolated static func chargeState(in reply: [String: WireValue]) -> ChargeSnapshot? {
+        guard let data = try? ControllerJSON.encoder.encode(reply),
+              let value = try? ControllerJSON.decoder.decode(ChargeSnapshot.self, from: data),
+              (try? value.validate()) != nil else { return nil }
+        return value
+    }
     private func fetch(_ request: URLRequest) async throws -> Data {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
@@ -243,9 +317,10 @@ actor LocalControllerClient: ControllerClient {
         let info = try await challenge(at: ControllerAddress.url(host: controller.host, port: controller.port, path: "/v1/info"))
         return try await exchange(operation: operation, body: body, controller: controller, info: info)
     }
-    private func challenge(at address: URL) async throws -> ControllerInfo {
+    private func challenge(at address: URL) async throws -> ControllerInfo { try await challenge(URLRequest(url: address)) }
+    private func challenge(_ request: URLRequest) async throws -> ControllerInfo {
         try Task.checkCancellation()
-        let data = try await fetch(URLRequest(url: address))
+        let data = try await fetch(request)
         let info = try JSONDecoder().decode(ControllerInfo.self, from: data)
         try info.validate()
         return info
@@ -266,6 +341,54 @@ actor LocalControllerClient: ControllerClient {
     }
 }
 
+/// Home Wi-Fi for a Pi that was paired over Bluetooth: the same sealed messages, straight to the Pi.
+/// No server or internet is involved; the phone and the Pi just need to share a network.
+protocol HomeWiFiTransport: Sendable {
+    /// Confirms the paired Pi answers on this network, or throws `notOnThisNetwork`.
+    func reach(_ controller: PairedController) async throws
+    func exchangeWiFi(controller: PairedController, operation: String,
+                      body: [String: WireValue]) async throws -> [String: WireValue]
+}
+
+extension LocalControllerClient: HomeWiFiTransport {
+    /// How long the Pi gets to answer on Wi-Fi before the phone uses Bluetooth instead. At home it answers
+    /// in a fraction of this; away from home this is the most a request waits before Bluetooth takes over.
+    static let wifiReachSeconds: Double = 2
+
+    func reach(_ controller: PairedController) async throws { _ = try await wifiChallenge(controller) }
+
+    func exchangeWiFi(controller: PairedController, operation: String,
+                      body: [String: WireValue]) async throws -> [String: WireValue] {
+        let info = try await wifiChallenge(controller)
+        return try await exchange(operation: operation, body: body, controller: controller, info: info)
+    }
+
+    /// Asks for the Pi's public identity. Nothing has been sent to the Pi when this fails, so the caller
+    /// can safely send the request over Bluetooth instead. A different device at the saved name counts as
+    /// "not on this network": the request is never sealed for it.
+    private func wifiChallenge(_ controller: PairedController) async throws -> ControllerInfo {
+        do {
+            var request = URLRequest(url: try ControllerAddress.url(host: controller.host, port: controller.port, path: "/v1/info"))
+            request.timeoutInterval = Self.wifiReachSeconds
+            let info = try await withThrowingTaskGroup(of: ControllerInfo.self) { group in
+                group.addTask { try await self.challenge(request) }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(Self.wifiReachSeconds))
+                    throw ControllerConnectionError.notOnThisNetwork
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else { throw ControllerConnectionError.notOnThisNetwork }
+                return first
+            }
+            guard info.deviceId == controller.deviceID else { throw ControllerConnectionError.notOnThisNetwork }
+            return info
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw ControllerConnectionError.notOnThisNetwork
+        }
+    }
+}
+
 /// Do not follow an untrusted LAN device's redirect with a controller request attached.
 private final class ControllerRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -279,53 +402,148 @@ protocol BluetoothControllerTransport: Sendable {
                      body: [String: WireValue]) async throws -> [String: WireValue]
 }
 
+/// Sends each request to the saved Pi. A Pi paired over Bluetooth is reached over home Wi-Fi whenever the
+/// phone shares its network, which is much faster, and over Bluetooth otherwise, so it keeps working
+/// nearby on any network or none. No server or internet is involved either way.
 actor ControllerClientRouter: ControllerClient {
     private let vault: any ControllerCredentialStore
     private let bluetooth: any BluetoothControllerTransport
     private let lan: any ControllerClient
+    private let wifi: (any HomeWiFiTransport)?
+    private let network: any LocalNetworkPath
+    private let now: @Sendable () -> Date
 
+    /// Which way the last requests went on the phone's current network.
+    private enum Route: Equatable { case tryWiFi, wifi, bluetooth(since: Date) }
+    private var route = Route.tryWiFi
+    private var routeNetwork: Int?
+    private var wifiCheck: Task<Void, Never>?
+    /// While on Bluetooth, how often Wi-Fi is checked again in the background (never in a request's way).
+    static let wifiRecheckSeconds: TimeInterval = 30
+
+    /// `wifi` defaults to the LAN client when it can carry Bluetooth pairings; a test LAN client that
+    /// can't leaves Bluetooth pairings on Bluetooth only.
     init(vault: any ControllerCredentialStore = ControllerVault.shared,
          bluetooth: any BluetoothControllerTransport,
-         lan: (any ControllerClient)? = nil) {
+         lan: (any ControllerClient)? = nil,
+         wifi: (any HomeWiFiTransport)? = nil,
+         network: (any LocalNetworkPath)? = nil,
+         now: @escaping @Sendable () -> Date = { Date() }) {
         self.vault = vault
         self.bluetooth = bluetooth
-        self.lan = lan ?? LocalControllerClient(vault: vault)
+        let lan = lan ?? LocalControllerClient(vault: vault)
+        self.lan = lan
+        self.wifi = wifi ?? (lan as? any HomeWiFiTransport)
+        self.network = network ?? SystemLocalNetworkPath.shared
+        self.now = now
     }
+
+    /// Home Wi-Fi first when the phone is on a network the Pi was last found on (or hasn't been tried on),
+    /// Bluetooth otherwise. A request that never reached the Pi over Wi-Fi goes over Bluetooth at once;
+    /// a change that may have reached it is not sent twice.
+    private func exchangeNearby(controller: PairedController, operation: String,
+                                body: [String: WireValue]) async throws -> [String: WireValue] {
+        if let wifi, await shouldTryWiFi(controller) {
+            do {
+                let reply = try await wifi.exchangeWiFi(controller: controller, operation: operation, body: body)
+                route = .wifi
+                return reply
+            } catch {
+                guard let mayHaveReachedPi = Self.wifiPathFailure(error) else { throw error }
+                route = .bluetooth(since: now())
+                if mayHaveReachedPi && !Self.isRead(operation) { throw ControllerConnectionError.timeout }
+            }
+        }
+        return try await bluetooth.exchangeBLE(controller: controller, operation: operation, body: body)
+    }
+
+    private func shouldTryWiFi(_ controller: PairedController) async -> Bool {
+        let state = await network.current()
+        if state.generation != routeNetwork {
+            // A new or changed network: the Pi may be on it. Forget what the last network taught us.
+            routeNetwork = state.generation
+            route = .tryWiFi
+            wifiCheck?.cancel(); wifiCheck = nil
+        }
+        guard state.onLocalNetwork else { return false }
+        switch route {
+        case .tryWiFi, .wifi: return true
+        case .bluetooth(let since):
+            if now().timeIntervalSince(since) >= Self.wifiRecheckSeconds { checkWiFiInBackground(controller, network: state.generation) }
+            return false
+        }
+    }
+
+    private func checkWiFiInBackground(_ controller: PairedController, network generation: Int) {
+        guard wifiCheck == nil, let wifi else { return }
+        wifiCheck = Task {
+            let found = (try? await wifi.reach(controller)) != nil
+            self.finishWiFiCheck(found: found, network: generation)
+        }
+    }
+
+    private func finishWiFiCheck(found: Bool, network generation: Int) {
+        // A check from a network the phone has since left changes nothing.
+        guard generation == routeNetwork else { return }
+        wifiCheck = nil
+        guard case .bluetooth = route else { return }
+        route = found ? .wifi : .bluetooth(since: now())
+    }
+
+    /// Lets a test wait for a background Wi-Fi check to finish.
+    func settleWiFiCheck() async { await wifiCheck?.value }
+
+    /// nil: the Pi itself answered (or the request was cancelled), so the error stands.
+    /// false: nothing reached the Pi. true: the connection broke after the request was sent.
+    private static func wifiPathFailure(_ error: Error) -> Bool? {
+        if ControllerRequestCancellation.contains(error) { return nil }
+        if case ControllerConnectionError.notOnThisNetwork = error { return false }
+        guard let code = (error as? URLError)?.code else { return nil }
+        switch code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .notConnectedToInternet, .secureConnectionFailed, .cannotLoadFromNetwork:
+            return true
+        default: return nil
+        }
+    }
+
+    /// Reads can be repeated safely over Bluetooth; changes are never sent twice.
+    private static func isRead(_ operation: String) -> Bool { operation.hasPrefix("get_") || operation == "ping" || operation == "status" }
 
     func fetchSnapshot() async throws -> ChargeSnapshot {
         if let controller = try bluetoothController() {
-            let body = try await bluetooth.exchangeBLE(controller: controller, operation: "get_snapshot", body: [:])
+            let body = try await exchangeNearby(controller: controller, operation: "get_snapshot", body: [:])
             return try decode(body)
         }
         return try await lan.fetchSnapshot()
     }
     func fetchSettings() async throws -> ControllerSettings {
         if let controller = try bluetoothController() {
-            let body = try await bluetooth.exchangeBLE(controller: controller, operation: "get_settings", body: [:])
+            let body = try await exchangeNearby(controller: controller, operation: "get_settings", body: [:])
             return try decode(body)
         }
         return try await lan.fetchSettings()
     }
     func saveWeekly(_ value: WeeklySchedule) async throws {
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_weekly", body: WireValue.dictionary(value))
+            _ = try await exchangeNearby(controller: controller, operation: "set_weekly", body: WireValue.dictionary(value))
         } else { try await lan.saveWeekly(value) }
     }
     func saveSleepWindows(_ value: SleepWindowUpdate) async throws {
         try value.validate()
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_sleep_windows", body: WireValue.dictionary(value))
+            _ = try await exchangeNearby(controller: controller, operation: "set_sleep_windows", body: WireValue.dictionary(value))
         } else { try await lan.saveSleepWindows(value) }
     }
     func fetchCombinedSavings(kind: String) async throws -> CombinedSavingsReport {
         if let controller = try bluetoothController() {
-            return try decode(try await bluetooth.exchangeBLE(controller:controller,operation:"get_savings",body:["kind":.string(kind)]))
+            return try decode(try await exchangeNearby(controller:controller,operation:"get_savings",body:["kind":.string(kind)]))
         }
         return try await lan.fetchCombinedSavings(kind:kind)
     }
     func fetchRates(day: String) async throws -> ControllerRatePage {
         if let controller = try bluetoothController() {
-            return try decode(try await bluetooth.exchangeBLE(controller: controller, operation: "get_rates", body: ["day": .string(day)]))
+            return try decode(try await exchangeNearby(controller: controller, operation: "get_rates", body: ["day": .string(day)]))
         }
         return try await lan.fetchRates(day: day)
     }
@@ -333,46 +551,53 @@ actor ControllerClientRouter: ControllerClient {
         if let controller = try bluetoothController() {
             var body: [String: WireValue] = ["limit": .number(4)]
             if let cursor { body["cursor"] = .number(Double(cursor)) }
-            return try decode(try await bluetooth.exchangeBLE(controller: controller, operation: "get_history", body: body))
+            return try decode(try await exchangeNearby(controller: controller, operation: "get_history", body: body))
         }
         return try await lan.fetchHistory(cursor: cursor)
     }
     func fetchTeslaHistory(vehicleId: String, cursor: Int?) async throws -> ControllerHistoryPage {
         if let controller = try bluetoothController() {
             let body = Self.historyBody(limit: 4, cursor: cursor, teslaVehicleId: vehicleId)
-            return try decode(try await bluetooth.exchangeBLE(controller: controller, operation: "get_history", body: body))
+            return try decode(try await exchangeNearby(controller: controller, operation: "get_history", body: body))
         }
         return try await lan.fetchTeslaHistory(vehicleId: vehicleId, cursor: cursor)
     }
     func saveCampaign(_ value: CampaignUpdate) async throws {
         try value.validate()
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_campaign", body: WireValue.dictionary(value))
+            _ = try await exchangeNearby(controller: controller, operation: "set_campaign", body: WireValue.dictionary(value))
         } else { try await lan.saveCampaign(value) }
     }
     func saveToday(_ value: TodayOverride?) async throws {
         if let controller = try bluetoothController() {
             let body: [String: WireValue] = try value.map { ["today": .object(try WireValue.dictionary($0))] } ?? ["today": .null]
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_today", body: body)
+            _ = try await exchangeNearby(controller: controller, operation: "set_today", body: body)
         } else { try await lan.saveToday(value) }
     }
-    func command(_ command: String) async throws {
+    func command(_ command: String) async throws { _ = try await commandReply(command) }
+    func commandReply(_ command: String) async throws -> ChargeSnapshot? {
         guard ["charge_now", "pause", "resume", "end"].contains(command) else { throw ControllerConnectionError.invalidMessage }
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: command, body: [:])
-        } else { try await lan.command(command) }
+            return LocalControllerClient.chargeState(in: try await exchangeNearby(controller: controller, operation: command, body: [:]))
+        }
+        return try await lan.commandReply(command)
+    }
+    func usesSlowLink() async -> Bool {
+        guard (try? bluetoothController()) != nil else { return false }
+        if case .wifi = route { return false }
+        return true
     }
 
     func setVirtualCarEnabled(_ enabled: Bool) async throws {
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_virtual_car", body: ["enabled": .bool(enabled)])
+            _ = try await exchangeNearby(controller: controller, operation: "set_virtual_car", body: ["enabled": .bool(enabled)])
         } else { try await lan.setVirtualCarEnabled(enabled) }
     }
 
     func setVirtualCarState(batteryPercent: Double, pluggedIn: Bool) async throws {
         guard batteryPercent.isFinite, (0...100).contains(batteryPercent) else { throw SnapshotError.invalid }
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_virtual_car_state",
+            _ = try await exchangeNearby(controller: controller, operation: "set_virtual_car_state",
                                                 body: ["batteryPercent": .number(batteryPercent), "pluggedIn": .bool(pluggedIn)])
         } else { try await lan.setVirtualCarState(batteryPercent: batteryPercent, pluggedIn: pluggedIn) }
     }
@@ -380,24 +605,24 @@ actor ControllerClientRouter: ControllerClient {
     func saveConnectionSettings(_ value: ConnectionSettingsUpdate) async throws {
         try value.validate()
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_connection_settings", body: WireValue.dictionary(value))
+            _ = try await exchangeNearby(controller: controller, operation: "set_connection_settings", body: WireValue.dictionary(value))
         } else { try await lan.saveConnectionSettings(value) }
     }
     func checkSmartPlug(password: String?) async throws {
         if let controller = try bluetoothController() {
             var body: [String: WireValue] = [:]
             if let password, !password.isEmpty { body["password"] = .string(password) }
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "check_smart_plug", body: body)
+            _ = try await exchangeNearby(controller: controller, operation: "check_smart_plug", body: body)
         } else { try await lan.checkSmartPlug(password: password) }
     }
     func setSmartPlugPower(on: Bool) async throws {
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "set_smart_plug_power", body: ["on": .bool(on)])
+            _ = try await exchangeNearby(controller: controller, operation: "set_smart_plug_power", body: ["on": .bool(on)])
         } else { try await lan.setSmartPlugPower(on: on) }
     }
     func authorizeTesla() async throws -> TeslaAuthorization {
         if let controller = try bluetoothController() {
-            let result = try await bluetooth.exchangeBLE(controller: controller, operation: "tesla_authorize", body: [:])
+            let result = try await exchangeNearby(controller: controller, operation: "tesla_authorize", body: [:])
             let value: TeslaAuthorization = try decode(result)
             try value.validate(); return value
         }
@@ -405,26 +630,44 @@ actor ControllerClientRouter: ControllerClient {
     }
     func completeTeslaAuthorization(code: String, state: String) async throws {
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "tesla_complete_authorization", body: ["code": .string(code), "state": .string(state)])
+            _ = try await exchangeNearby(controller: controller, operation: "tesla_complete_authorization", body: ["code": .string(code), "state": .string(state)])
         } else { try await lan.completeTeslaAuthorization(code: code, state: state) }
     }
     func refreshTesla() async throws {
-        if let controller = try bluetoothController() { _ = try await bluetooth.exchangeBLE(controller: controller, operation: "tesla_refresh", body: [:]) }
+        if let controller = try bluetoothController() { _ = try await exchangeNearby(controller: controller, operation: "tesla_refresh", body: [:]) }
         else { try await lan.refreshTesla() }
     }
+    func teslaAction(_ action: TeslaAction) async throws {
+        if let controller = try bluetoothController() { _ = try await exchangeNearby(controller: controller, operation: action.rawValue, body: [:]) }
+        else { try await lan.teslaAction(action) }
+    }
+    func saveProfile(name: String) async throws {
+        if let controller = try bluetoothController() {
+            _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.saveProfile, body: ControllerAccountRequest.profileBody(name))
+        } else { try await lan.saveProfile(name: name) }
+    }
+    func forgetThisPhone() async throws {
+        if let controller = try bluetoothController() { _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.forgetPhone, body: [:]) }
+        else { try await lan.forgetThisPhone() }
+    }
+    func resetController() async throws {
+        if let controller = try bluetoothController() {
+            _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
+        } else { try await lan.resetController() }
+    }
     func selectTeslaVehicle(_ vehicleId: String) async throws {
-        if let controller = try bluetoothController() { _ = try await bluetooth.exchangeBLE(controller: controller, operation: "tesla_select_vehicle", body: ["vehicleId": .string(vehicleId)]) }
+        if let controller = try bluetoothController() { _ = try await exchangeNearby(controller: controller, operation: "tesla_select_vehicle", body: ["vehicleId": .string(vehicleId)]) }
         else { try await lan.selectTeslaVehicle(vehicleId) }
     }
     func disconnectTesla(accountId: String?) async throws {
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "tesla_disconnect", body: TeslaAccountBody.disconnect(accountId))
+            _ = try await exchangeNearby(controller: controller, operation: "tesla_disconnect", body: TeslaAccountBody.disconnect(accountId))
         } else { try await lan.disconnectTesla(accountId: accountId) }
     }
     func activateConnection(_ mode: ControllerConnectionMode) async throws {
         guard mode == .tesla || mode == .virtual else { throw ControllerConnectionError.invalidMessage }
         if let controller = try bluetoothController() {
-            _ = try await bluetooth.exchangeBLE(controller: controller, operation: "activate_connection", body: ["mode": .string(mode.rawValue)])
+            _ = try await exchangeNearby(controller: controller, operation: "activate_connection", body: ["mode": .string(mode.rawValue)])
         } else { try await lan.activateConnection(mode) }
     }
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
@@ -432,7 +675,7 @@ actor ControllerClientRouter: ControllerClient {
         if let controller = try bluetoothController() {
             var body: [String: WireValue] = ["command": .string(command.rawValue)]
             if let value { body["value"] = .number(Double(value)) }
-            let receipt: TeslaCommandReceipt = try decode(try await bluetooth.exchangeBLE(controller: controller, operation: "tesla_command", body: body))
+            let receipt: TeslaCommandReceipt = try decode(try await exchangeNearby(controller: controller, operation: "tesla_command", body: body))
             try receipt.validate(expected: command)
         } else { try await lan.teslaCommand(command, value: value) }
     }

@@ -5,7 +5,47 @@ import Foundation
 actor HistoryInterfaceFixture: ControllerClient {
     static let now = ISO8601DateFormatter().date(from: "2026-11-06T15:00:00Z")!
     private var campaign: CampaignSchedule
-    init() {
+    private let requestDelay: Duration
+    /// `--tesla-car VIN,model,paint,wheels[,charge_limit]`: a connected and approved Tesla.
+    private var teslaCar: [String]?
+    /// `--profile-name NAME`: the SPARC box's name (SPARC when absent).
+    private var profileName: String?
+    /// How many times this phone asked the Pi to reset or to forget it.
+    private(set) var resets = 0, forgets = 0
+    private var activeMode: ControllerConnectionMode
+    /// `--tesla-state charging|stopped|unplugged|complete|asleep|away`: what the fixed Tesla is doing.
+    private var teslaState = "charging"
+    private var teslaAsleep = false
+    private var teslaAtHome: Bool? = true
+    private var teslaHomeSet = true
+    /// `--tesla-charging-only`: the owner allowed charging only, not location or waking.
+    private let teslaExtras: Bool
+    private var teslaLimit = 80.0
+    /// `--unpriced-energy`: part of the session was charged while the Pi had no electricity prices.
+    private let unpricedEnergy: Bool
+    /// `--tesla-routine`: the Pi runs the nightly schedule on the active Tesla, as current Pi software does.
+    private let teslaRoutine: Bool
+    init(requestDelay: Duration = .zero, teslaCar: String? = nil, unpricedEnergy: Bool = false,
+         teslaState: String? = nil, teslaExtras: Bool = true, teslaRoutine: Bool = false, profileName: String? = nil) {
+        self.requestDelay = requestDelay
+        self.teslaRoutine = teslaRoutine
+        self.profileName = profileName
+        self.unpricedEnergy = unpricedEnergy
+        self.teslaExtras = teslaExtras
+        switch teslaState {
+        // A car left plugged in reports Stopped when it falls asleep.
+        case "asleep": self.teslaState = "stopped"; teslaAsleep = true; teslaAtHome = nil
+        case "away": self.teslaState = "unplugged"; teslaAtHome = false
+        case let state? where ["charging", "stopped", "unplugged", "complete"].contains(state): self.teslaState = state
+        default: break
+        }
+        if !teslaExtras { teslaAtHome = nil; teslaHomeSet = false }
+        let car = teslaCar.map { $0.components(separatedBy: ",") }.flatMap { (4...5).contains($0.count) ? $0 : nil }
+        self.teslaCar = car
+        activeMode = car == nil ? .virtual : .tesla
+        if let car, car.count == 5, let limit = Double(car[4]), (50...100).contains(limit) {
+            teslaLimit = limit
+        }
         func date(_ value: String) -> Date { ISO8601DateFormatter().date(from: value)! }
         campaign = CampaignSchedule(campaignId: "interface-test", startDate: "2026-11-05", nights: 7,
                                     startMinutes: 1320, departureMinutes: 420, initialBatteryPercent: 20,
@@ -19,15 +59,57 @@ actor HistoryInterfaceFixture: ControllerClient {
                                                                     initialBatteryPercent: 20, targetBatteryPercent: 80,
                                                                     finalizedAt: date("2026-11-06T13:06:00Z")))
     }
+    private func pauseForInterfaceTest() async throws {
+        if requestDelay > .zero { try await Task.sleep(for: requestDelay) }
+    }
     func fetchSettings() async throws -> ControllerSettings {
+        try await pauseForInterfaceTest()
         var weekly = WeeklySchedule.default; weekly.enabled = false
-        return ControllerSettings(weekly: weekly, today: nil, virtualCarEnabled: true, campaign: campaign)
+        var settings = ControllerSettings(weekly: weekly, today: nil, virtualCarEnabled: true, campaign: campaign)
+        settings.profile = ControllerProfile(name: profileName ?? BoxName.defaultName)
+        if let car = teslaCar {
+            let vehicle = ControllerConnections.Tesla.Vehicle(
+                id: "1", vin: car[0], displayName: "My Tesla",
+                look: .init(carType: car[1], exteriorColor: car[2], wheelType: car[3], trimBadging: "74d"))
+            let complete = teslaState == "complete"
+            var reading = ControllerConnections.Tesla.ChargeState(batteryPercent: complete ? teslaLimit : 64,
+                                                                  pluggedIn: teslaState != "unplugged",
+                                                                  powerKW: teslaState == "charging" ? 7.2 : 0, state: teslaState,
+                                                                  updatedAt: teslaAsleep ? Self.now.addingTimeInterval(-3 * 3600) : Self.now,
+                                                                  vehicleName: "My Tesla", source: "TeslaFleetAPI",
+                                                                  timestampSource: "vehicle", stale: teslaAsleep, targetPercent: teslaLimit)
+            reading.asleep = teslaAsleep
+            reading.parked = true
+            reading.atHome = teslaAtHome
+            if teslaAtHome == false { reading.homeDistanceMeters = 3400 }
+            settings.connections = ControllerConnections(revision: 1, mode: .tesla, activeMode: activeMode,
+                virtual: .init(model: .cybertruck, batteryPercent: 20, pluggedIn: true),
+                smartPlug: .init(address: nil, vehicleSource: .tesla, status: "not_configured"),
+                tesla: .init(configured: true, authorized: true, status: "connected", vehicleName: "My Tesla", error: nil,
+                             vehicleId: "1", vehicles: [vehicle], keyPairingURL: nil, commandsReady: true, keyPaired: true,
+                             chargeState: reading, permissions: .init(location: teslaExtras, wake: teslaExtras),
+                             homeSet: teslaHomeSet))
+        }
+        return settings
     }
     func fetchSnapshot() async throws -> ChargeSnapshot {
+        try await pauseForInterfaceTest()
         var value = ChargeSnapshot.demo(now: Self.now)
         value.state = .complete; value.batteryPercent = 80; value.powerKW = 0
         value.energyKWh = 60 / 0.9; value.estimatedCost = 1.42; value.currentRateCents = -0.2
         value.realPricing = true; value.rateAvailable = true; value.costAvailable = true
+        if unpricedEnergy { value.costAvailable = false; value.costFinal = false; value.unpricedEnergyKWh = 12.4 }
+        if teslaRoutine, teslaCar != nil, activeMode == .tesla {
+            // The Pi's Tesla snapshot: the car's own battery and power, the routine's target and deadline.
+            let complete = teslaState == "complete"
+            value.state = teslaState == "charging" ? .charging : teslaState == "unplugged" ? .unplugged : complete ? .complete : .waiting
+            value.batteryPercent = complete ? Int(teslaLimit) : 64
+            value.powerKW = teslaState == "charging" ? 7.2 : 0
+            value.energyKWh = 0; value.estimatedCost = 0
+            value.vehicleName = "My Tesla"; value.virtualCar = false; value.source = "TeslaFleetAPI"
+            value.manualOnly = false; value.scheduleAvailable = true; value.targetAvailable = true
+            value.telemetryStale = teslaAsleep
+        }
         return value
     }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
@@ -60,11 +142,65 @@ actor HistoryInterfaceFixture: ControllerClient {
     }
     func saveCampaign(_ value: CampaignUpdate) async throws {
         try value.validate()
+        try await pauseForInterfaceTest()
         campaign.revision += 1; campaign.targetBatteryPercent = value.targetBatteryPercent
         campaign.enabled = value.enabled; campaign.departureMinutes = value.departureMinutes
     }
     func saveWeekly(_ value: WeeklySchedule) async throws {}
     func saveToday(_ value: TodayOverride?) async throws {}
     func command(_ command: String) async throws {}
+    // With `--tesla-car`, reading the car again just keeps the fixed reading above.
+    func refreshTesla() async throws {
+        if teslaCar == nil { throw ControllerConnectionError.unavailable("Tesla access is not available on this controller.") }
+    }
+    func selectTeslaVehicle(_ vehicleId: String) async throws {}
+    func activateConnection(_ mode: ControllerConnectionMode) async throws {
+        activeMode = mode
+    }
+    /// The fixed Tesla obeys at once, so the controls can be tried without a car. Like the Pi, it wakes an
+    /// asleep car first only when the owner allowed it, and refuses a charge it can't start.
+    func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
+        guard teslaCar != nil else { throw ControllerConnectionError.unavailable("Tesla access is not available on this controller.") }
+        try command.validate(value: value)
+        try await pauseForInterfaceTest()
+        if teslaAsleep {
+            guard teslaExtras else { throw ControllerConnectionError.unavailable("Your Tesla is asleep. Open the Tesla app to wake it.") }
+            teslaAsleep = false; teslaAtHome = teslaHomeSet ? true : nil
+        }
+        switch command {
+        case .start:
+            if teslaState == "unplugged" { throw ControllerConnectionError.unavailable("Your Tesla isn't plugged in. Plug it in to start charging.") }
+            teslaState = "charging"
+        case .stop: teslaState = "stopped"
+        case .setLimit: teslaLimit = Double(value ?? 80)
+        }
+    }
+    func teslaAction(_ action: TeslaAction) async throws {
+        guard teslaCar != nil else { throw ControllerConnectionError.unavailable("Tesla access is not available on this controller.") }
+        try await pauseForInterfaceTest()
+        switch action {
+        case .wake:
+            guard teslaExtras else { throw ControllerConnectionError.unavailable("SPARC needs permission to wake your Tesla.") }
+            teslaAsleep = false; teslaAtHome = teslaHomeSet ? true : nil
+        case .setHome:
+            guard teslaExtras else { throw ControllerConnectionError.unavailable("SPARC needs permission to see where your Tesla is.") }
+            teslaHomeSet = true; teslaAtHome = true
+        case .clearHome: teslaHomeSet = false; teslaAtHome = nil
+        }
+    }
+    func fetchTeslaHistory(vehicleId: String, cursor: Int?) async throws -> ControllerHistoryPage {
+        try await fetchHistory(cursor: cursor)
+    }
+    func saveProfile(name: String) async throws {
+        try await pauseForInterfaceTest()
+        profileName = BoxName.clean(name).flatMap { $0 == BoxName.defaultName ? nil : $0 }
+    }
+    func forgetThisPhone() async throws { forgets += 1 }
+    /// Like the Pi: the Tesla sign-in goes, the box is called SPARC again and the virtual car charges.
+    func resetController() async throws {
+        try await pauseForInterfaceTest()
+        resets += 1
+        profileName = nil; teslaCar = nil; activeMode = .virtual
+    }
 }
 #endif

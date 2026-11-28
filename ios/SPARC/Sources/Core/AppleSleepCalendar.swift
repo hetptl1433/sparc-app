@@ -120,7 +120,13 @@ struct SleepWindowUpdate: Codable, Equatable, Sendable {
             return false
         }
     }
-    func refresh(store: AppStore, force: Bool = false) async {
+    /// After the Pi was reset its Calendar link is gone, so this phone stops sending its sleep events.
+    func forgetLink() {
+        guard selection != nil else { return }
+        selection = nil; defaults.removeObject(forKey: key); lastSent = nil; nextWindow = nil
+        message = "Choose the Calendar event that marks your sleep time."
+    }
+        func refresh(store: AppStore, force: Bool = false) async {
         guard !working, let selected = selection, selected.controllerID == store.calendarControllerID, !store.isDemo,
               force || dirty || Date().timeIntervalSince(lastAttempt) >= 30 else { return }
         working = true; lastAttempt = Date(); dirty = false

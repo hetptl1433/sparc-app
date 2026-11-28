@@ -518,6 +518,129 @@ final class ControllerProtocolTests: XCTestCase {
         XCTAssertEqual(try storage.load(), paired)
     }
 
+    // MARK: Home Wi-Fi first, Bluetooth nearby
+
+    private func nearbyRouter(_ mode: FakeHomeWiFi.Mode, onLocalNetwork: Bool = true)
+        -> (ControllerClientRouter, RecordingBluetoothTransport, FakeHomeWiFi, FakeNetworkPath, TestClock) {
+        var paired = pairedController()
+        paired.bluetoothPeripheralID = UUID().uuidString
+        let bluetooth = RecordingBluetoothTransport(), wifi = FakeHomeWiFi(mode)
+        let path = FakeNetworkPath(onLocalNetwork: onLocalNetwork), clock = TestClock()
+        let router = ControllerClientRouter(vault: MemoryControllerCredentialStore(paired), bluetooth: bluetooth,
+                                            lan: RecordingLANClient(), wifi: wifi, network: path, now: { clock.now })
+        return (router, bluetooth, wifi, path, clock)
+    }
+
+    func testBluetoothPairedPiIsReachedOverHomeWiFiWhenThePhoneSharesItsNetwork() async throws {
+        let (client, bluetooth, wifi, _, _) = nearbyRouter(.answers)
+        _ = try await client.fetchSettings()
+        _ = try await client.fetchSnapshot()
+        try await client.saveWeekly(.default)
+        try await client.command("pause")
+        let wifiOperations = await wifi.operations, bleOperations = await bluetooth.operations
+        XCTAssertEqual(wifiOperations, ["get_settings", "get_snapshot", "set_weekly", "pause"])
+        XCTAssertTrue(bleOperations.isEmpty, "Bluetooth is not needed on the Pi's own Wi-Fi")
+    }
+
+    func testPiNotOnThisWiFiUsesBluetoothAtOnceAndStopsTryingWiFiForEachRequest() async throws {
+        let (client, bluetooth, wifi, _, _) = nearbyRouter(.notOnThisNetwork)
+        _ = try await client.fetchSettings()
+        try await client.command("charge_now")
+        _ = try await client.fetchSnapshot()
+        let bleOperations = await bluetooth.operations, attempts = await wifi.attempts
+        XCTAssertEqual(bleOperations, ["get_settings", "charge_now", "get_snapshot"])
+        XCTAssertEqual(attempts, 1, "Only the first request waits for Wi-Fi on a network without the Pi")
+    }
+
+    func testWithoutWiFiThePhoneGoesStraightToBluetooth() async throws {
+        let (client, bluetooth, wifi, _, _) = nearbyRouter(.answers, onLocalNetwork: false)
+        try await client.command("charge_now")
+        let bleOperations = await bluetooth.operations, attempts = await wifi.attempts
+        XCTAssertEqual(bleOperations, ["charge_now"])
+        XCTAssertEqual(attempts, 0)
+    }
+
+    func testAChangeThatMayHaveReachedThePiOverWiFiIsNeverSentAgainOverBluetooth() async throws {
+        let (client, bluetooth, wifi, _, _) = nearbyRouter(.lostAfterSending)
+        do { try await client.command("charge_now"); XCTFail("A change whose reply was lost was reported as done") }
+        catch { XCTAssertEqual(error.localizedDescription, ControllerConnectionError.timeout.localizedDescription) }
+        var bleOperations = await bluetooth.operations
+        XCTAssertTrue(bleOperations.isEmpty, "Charge now must not run twice")
+        // The connection broke, so the next request goes over Bluetooth without waiting for Wi-Fi.
+        _ = try await client.fetchSettings()
+        bleOperations = await bluetooth.operations
+        let wifiOperations = await wifi.operations
+        XCTAssertEqual(bleOperations, ["get_settings"])
+        XCTAssertEqual(wifiOperations, ["charge_now"])
+    }
+
+    func testAReadLostOverWiFiIsReadAgainOverBluetooth() async throws {
+        let (client, bluetooth, wifi, _, _) = nearbyRouter(.lostAfterSending)
+        let settings = try await client.fetchSettings()
+        XCTAssertEqual(settings.weekly, .default)
+        let bleOperations = await bluetooth.operations, wifiOperations = await wifi.operations
+        XCTAssertEqual(wifiOperations, ["get_settings"])
+        XCTAssertEqual(bleOperations, ["get_settings"])
+    }
+
+    func testThePisOwnAnswerOverWiFiStandsAndWiFiStaysInUse() async throws {
+        let (client, bluetooth, wifi, _, _) = nearbyRouter(.piRefuses)
+        do { try await client.saveWeekly(.default); XCTFail("The Pi's refusal was hidden") }
+        catch { XCTAssertEqual(error.localizedDescription, "Setup window is closed.") }
+        do { try await client.command("pause"); XCTFail("The Pi's refusal was hidden") } catch {}
+        let bleOperations = await bluetooth.operations, attempts = await wifi.attempts
+        XCTAssertTrue(bleOperations.isEmpty)
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testSwitchingNetworksTriesWiFiAgain() async throws {
+        let (client, bluetooth, wifi, path, _) = nearbyRouter(.notOnThisNetwork)
+        _ = try await client.fetchSettings()
+        await wifi.set(.answers)
+        _ = try await client.fetchSettings()
+        await path.switchNetwork()
+        _ = try await client.fetchSettings()
+        let bleOperations = await bluetooth.operations, wifiOperations = await wifi.operations
+        XCTAssertEqual(bleOperations, ["get_settings", "get_settings"])
+        XCTAssertEqual(wifiOperations, ["get_settings"], "Joining the Pi's network moves requests back to Wi-Fi")
+    }
+
+    func testWhileOnBluetoothWiFiIsCheckedAgainInTheBackground() async throws {
+        let (client, bluetooth, wifi, _, clock) = nearbyRouter(.notOnThisNetwork)
+        _ = try await client.fetchSettings()
+        await wifi.set(.answers)
+        clock.advance(ControllerClientRouter.wifiRecheckSeconds + 1)
+        _ = try await client.fetchSettings()
+        await client.settleWiFiCheck()
+        _ = try await client.fetchSettings()
+        let bleOperations = await bluetooth.operations, wifiOperations = await wifi.operations
+        let checks = await wifi.reachChecks
+        XCTAssertEqual(bleOperations, ["get_settings", "get_settings"], "The check never holds up a request")
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(wifiOperations, ["get_settings"])
+    }
+
+    func testHomeWiFiCarriesABluetoothPairingsSealedRequestsOnlyToThatPi() async throws {
+        var paired = pairedController()
+        paired.bluetoothPeripheralID = UUID().uuidString
+        let storage = MemoryControllerCredentialStore(paired)
+        let server = LANTestController(info: info)
+        let client = lanClient(server, storage: storage)
+        try await client.reach(paired)
+        let body = try await client.exchangeWiFi(controller: paired, operation: "ping", body: [:])
+        XCTAssertEqual(body["deviceId"], .string(info.deviceId))
+        XCTAssertEqual(server.operations, ["ping"])
+        XCTAssertFalse(server.containsPlaintextKey)
+        // Another device answering at the saved name never receives a sealed request.
+        let impostor = LANTestController(info: info, failure: "forged-info")
+        let other = lanClient(impostor, storage: storage)
+        do {
+            _ = try await other.exchangeWiFi(controller: paired, operation: "charge_now", body: [:])
+            XCTFail("A request was sealed for a different device")
+        } catch ControllerConnectionError.notOnThisNetwork {}
+        XCTAssertTrue(impostor.operations.isEmpty)
+    }
+
     @MainActor
     func testReplacementDistinguishesCopiedControllerNameBySavedRadioAndPreservesPairingOnCancel() throws {
         let oldRadio = UUID()
@@ -855,4 +978,48 @@ private actor RecordingLANClient: ControllerClient {
     func saveToday(_ value: TodayOverride?) async throws { operations.append("set_today") }
     func command(_ command: String) async throws { operations.append(command) }
     func setVirtualCarEnabled(_ enabled: Bool) async throws { operations.append("set_virtual_car") }
+}
+
+private actor FakeHomeWiFi: HomeWiFiTransport {
+    enum Mode { case answers, notOnThisNetwork, lostAfterSending, piRefuses }
+    private var mode: Mode
+    private(set) var operations: [String] = []
+    private(set) var attempts = 0
+    private(set) var reachChecks = 0
+    init(_ mode: Mode) { self.mode = mode }
+    func set(_ mode: Mode) { self.mode = mode }
+    func reach(_ controller: PairedController) async throws {
+        reachChecks += 1
+        if mode == .notOnThisNetwork { throw ControllerConnectionError.notOnThisNetwork }
+    }
+    func exchangeWiFi(controller: PairedController, operation: String,
+                      body: [String: WireValue]) async throws -> [String: WireValue] {
+        attempts += 1
+        switch mode {
+        case .notOnThisNetwork: throw ControllerConnectionError.notOnThisNetwork
+        case .lostAfterSending: operations.append(operation); throw URLError(.networkConnectionLost)
+        case .piRefuses: operations.append(operation); throw ControllerConnectionError.unavailable("Setup window is closed.")
+        case .answers:
+            operations.append(operation)
+            switch operation {
+            case "get_settings": return try WireValue.dictionary(ControllerSettings(weekly: .default, today: nil))
+            case "get_snapshot": return try WireValue.dictionary(ChargeSnapshot.demo())
+            default: return [:]
+            }
+        }
+    }
+}
+
+private actor FakeNetworkPath: LocalNetworkPath {
+    private var state: LocalNetworkState
+    init(onLocalNetwork: Bool) { state = LocalNetworkState(onLocalNetwork: onLocalNetwork, generation: 1) }
+    func current() -> LocalNetworkState { state }
+    func switchNetwork() { state = LocalNetworkState(onLocalNetwork: true, generation: state.generation + 1) }
+}
+
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Date(timeIntervalSince1970: 1_800_000_000)
+    var now: Date { lock.lock(); defer { lock.unlock() }; return value }
+    func advance(_ seconds: TimeInterval) { lock.lock(); value += seconds; lock.unlock() }
 }

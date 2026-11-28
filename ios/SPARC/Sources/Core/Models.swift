@@ -68,6 +68,30 @@ struct ControllerSettings: Codable, Equatable, Sendable {
     var clients: ControllerClients? = nil
     var connections: ControllerConnections? = nil
     var sleepCalendar: SleepCalendarStatus? = nil
+    /// The SPARC box's name, kept on the Pi. Missing on a Pi from before names.
+    var profile: ControllerProfile? = nil
+}
+
+/// The SPARC box's own name ("SPARC" until the owner renames it), kept on the Pi and shown by every phone
+/// and the Pi's screen. No sign-in: any phone that pairs with the Pi's pairing code is a remote for it.
+struct ControllerProfile: Codable, Equatable, Sendable {
+    var name: String?
+}
+
+enum BoxName {
+    static let defaultName = "SPARC"
+    /// The Pi counts characters the way Swift counts Unicode scalars.
+    static let maxLength = 30
+
+    /// Spaces collapsed, ends trimmed; nil when nothing is left.
+    static func clean(_ raw: String) -> String? {
+        let value = raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        return value.isEmpty ? nil : value
+    }
+    static func isTooLong(_ name: String) -> Bool { name.unicodeScalars.count > maxLength }
+    static func initials(_ name: String) -> String {
+        name.split(separator: " ").prefix(2).compactMap { $0.first.map { String($0).uppercased() } }.joined()
+    }
 }
 
 enum ControllerConnectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -107,6 +131,29 @@ enum TeslaChargeCommand: String, Sendable {
             guard let value, (50...100).contains(value) else { throw ScheduleValidationError.target }
         } else if value != nil { throw ControllerConnectionError.invalidMessage }
     }
+}
+
+/// A Tesla command that can't work yet, said before anything is sent.
+struct TeslaCommandProblem: Identifiable, Equatable, Sendable {
+    enum Fix: Equatable, Sendable {
+        case chargeWithTesla, approveInTeslaApp, allowMoreAccess
+        var title: String {
+            switch self {
+            case .chargeWithTesla: return "Charge with this Tesla"
+            case .approveInTeslaApp: return "Open the Tesla app"
+            case .allowMoreAccess: return "Sign in with Tesla"
+            }
+        }
+    }
+    var title: String
+    var message: String
+    var fix: Fix? = nil
+    var id: String { title + "\n" + message }
+}
+
+/// Tesla requests that are not charging commands. Each one is billed by Tesla, so the app sends them only on a tap.
+enum TeslaAction: String, Sendable {
+    case wake = "tesla_wake", setHome = "tesla_set_home", clearHome = "tesla_clear_home"
 }
 
 struct TeslaCommandReceipt: Decodable, Sendable {
@@ -149,6 +196,26 @@ struct ControllerConnections: Codable, Equatable, Sendable {
             var source: String
             var timestampSource: String
             var stale: Bool?
+            /// The car's own charge limit, when Tesla reports it.
+            var targetPercent: Double?
+            var energyAddedKWh: Double? = nil
+            var remainingMinutes: Int? = nil
+            /// The car was asleep, so this is Tesla's last report of it; reading it did not wake the car.
+            /// Older Pis leave it out.
+            var asleep: Bool? = nil
+            /// In Park (an asleep car is parked). nil when the Pi doesn't know.
+            var parked: Bool? = nil
+            /// At the home saved on the Pi. nil when unknown: no location permission, no home saved, or asleep.
+            var atHome: Bool? = nil
+            /// How far from home, rounded to 100 m, when the car is away. The position itself stays on the Pi.
+            var homeDistanceMeters: Int? = nil
+        }
+        /// What the owner allowed SPARC beyond charging when signing in with Tesla.
+        struct Permissions: Codable, Equatable, Sendable {
+            /// Tesla's Vehicle Location: lets SPARC tell whether the car is at home.
+            var location: Bool
+            /// Tesla's Vehicle Commands: lets SPARC wake a sleeping car before a command.
+            var wake: Bool
         }
         struct Vehicle: Codable, Equatable, Identifiable, Sendable {
             var id: String
@@ -156,6 +223,14 @@ struct ControllerConnections: Codable, Equatable, Sendable {
             var displayName: String
             /// The Tesla account this car comes from. A Pi that holds a single account leaves it out.
             var accountId: String?
+            /// How to draw the car (Tesla's `vehicle_config` words), once the Pi has read the car. Older Pis leave it out.
+            var look: Look?
+            struct Look: Codable, Equatable, Sendable {
+                var carType: String
+                var exteriorColor: String?
+                var wheelType: String?
+                var trimBadging: String?
+            }
         }
         /// One Tesla sign-in on the Pi. A Pi that holds a single account doesn't send this list.
         struct Account: Codable, Equatable, Identifiable, Sendable {
@@ -174,10 +249,16 @@ struct ControllerConnections: Codable, Equatable, Sendable {
         var vehicles: [Vehicle]?
         var keyPairingURL: URL?
         var commandsReady: Bool?
+        /// Tesla's last answer about SPARC's key for the selected car. Unlike `commandsReady` it does not lapse
+        /// five minutes after the check. Older Pis leave it out.
+        var keyPaired: Bool?
         var chargeState: ChargeState?
         var accounts: [Account]?
         /// The account that owns the selected car; charging commands go through it.
         var accountId: String?
+        /// For the selected car. Older Pis leave these out.
+        var permissions: Permissions? = nil
+        var homeSet: Bool? = nil
     }
     var revision: Int
     var mode: ControllerConnectionMode
@@ -314,6 +395,10 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
     var costFinal: Bool? = nil
     var unpricedEnergyKWh: Double? = nil
     var control: ControllerControl? = nil
+    /// Planner metadata describes the schedule; state remains the current-state authority.
+    var smartCharging: Bool? = nil
+    var plannerReason: String? = nil
+    var nextChargeAt: Date? = nil
 
     /// Tesla reports cached vehicle measurements separately from unavailable session totals.
     var manualOnly: Bool? = nil
@@ -323,6 +408,10 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
     var savingsAvailable: Bool? = nil
     var scheduleAvailable: Bool? = nil
     var targetAvailable: Bool? = nil
+
+    /// A current Pi runs the nightly schedule on the Tesla exactly as on the virtual car; an older one leaves
+    /// the Tesla to the owner's taps (manualOnly).
+    var teslaRoutine: Bool { source == "TeslaFleetAPI" && manualOnly == false && scheduleAvailable == true }
 
     /// Values shown only in the explicitly labeled design demo.
     static func demo(now: Date = Date()) -> ChargeSnapshot {
@@ -351,6 +440,7 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
 
     func validate() throws {
         try control?.validate()
+        guard nextChargeAt?.timeIntervalSince1970.isFinite != false else { throw SnapshotError.invalid }
         guard (0...100).contains(batteryPercent), (50...100).contains(targetPercent),
               !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               vehicleName.utf8.count <= 128, windowEnd >= windowStart,
@@ -369,6 +459,54 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
             guard batteryPercent == 0, powerKW == 0, energyKWh == 0,
                   remainingMinutes == 0, monthlySavings == 0, currentRateCents == 0,
                   estimatedCost == 0, sessionSavings == 0 else { throw SnapshotError.invalid }
+        }
+    }
+}
+
+
+/// One interpretation of the controller state for Home and Charge.
+/// A future smart window never changes an acknowledged manual charge to waiting.
+struct ChargingPresentation: Equatable, Sendable {
+    let snapshot: ChargeSnapshot
+    let mode: ChargingMode
+    let hasSchedule: Bool
+    let now: Date
+
+    var canChargeNow: Bool { snapshot.state == .waiting || snapshot.state == .paused }
+    var canResumeSmartPlan: Bool {
+        snapshot.state == .charging && snapshot.smartCharging == true
+    }
+    var plannedStart: Date? {
+        guard hasSchedule else { return nil }
+        if let next = snapshot.nextChargeAt, next > now { return next }
+        return snapshot.windowEnd > snapshot.windowStart && snapshot.windowStart > now ? snapshot.windowStart : nil
+    }
+    var title: String {
+        switch snapshot.state {
+        case .waiting:
+            guard hasSchedule else { return "Ready to charge" }
+            return mode == .smart ? "Waiting for a better time" : "Waiting for scheduled start"
+        case .charging: return "Charging now"
+        case .paused: return "Paused"
+        case .complete: return "Target reached"
+        case .unplugged: return "Not plugged in"
+        case .offline: return "Can't reach your SPARC box"
+        }
+    }
+    func detail(startTime: String?) -> String {
+        switch snapshot.state {
+        case .waiting:
+            guard hasSchedule else { return "No charging window is scheduled. Choose Charge now to start." }
+            let reason = mode == .smart ? "Waiting for better charging hours." : "Waiting for your scheduled charging time."
+            return reason + (startTime.map { " Starts at \($0). Charge now to start sooner." }
+                ?? " Your plan will start automatically. Charge now to start sooner.")
+        case .charging:
+            if canResumeSmartPlan { return "Charging now. Use the smart plan to follow the planned charging hours." }
+            return "\(snapshot.powerKW.formatted(.number.precision(.fractionLength(1)))) kW · charging to \(snapshot.targetPercent)%"
+        case .paused: return "Charging is paused. Resume the plan or choose Charge now."
+        case .complete: return "\(snapshot.batteryPercent)% · your charging target has been reached."
+        case .unplugged: return "Connect your charging cable before starting a charge."
+        case .offline: return "Make sure it's plugged in and your iPhone is nearby. SPARC keeps trying."
         }
     }
 }

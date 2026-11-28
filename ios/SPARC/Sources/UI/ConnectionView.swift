@@ -9,9 +9,7 @@ struct TeslaConnectionSetupView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmRemove = false
-    @State private var confirmSwitchAccount = false
     @State private var removingAccount: ControllerConnections.Tesla.Account?
-    @State private var switchingTo: ControllerConnections.Tesla.Vehicle?
     @State private var checkState = CheckState.idle
     @State private var awaitingApproval = false
 
@@ -36,40 +34,6 @@ struct TeslaConnectionSetupView: View {
             awaitingApproval = false
             Task { await check() }
         }
-        .confirmationDialog("Switch Tesla account?", isPresented: $confirmSwitchAccount, titleVisibility: .visible) {
-            Button("Sign in to Tesla") { Task { await switchAccount() } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(teslaActive ? "Sign in with the Tesla account that has your car. SPARC charges the virtual car until you pick a car from that account."
-                 : "Sign in with the Tesla account that has your car.")
-        }
-        .confirmationDialog("Remove Tesla?", isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("Remove Tesla", role: .destructive) { Task { await store.disconnectTesla(); checkState = .idle } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(teslaActive ? "SPARC switches to the virtual car and forgets your Tesla sign-in. Nothing changes on your car."
-                 : "SPARC forgets your Tesla sign-in. Nothing changes on your car.")
-        }
-        .confirmationDialog(removingAccount.map { "Remove \($0.label)?" } ?? "Remove Tesla account?",
-                            isPresented: Binding(get: { removingAccount != nil }, set: { if !$0 { removingAccount = nil } }),
-                            titleVisibility: .visible, presenting: removingAccount) { account in
-            Button("Remove account", role: .destructive) {
-                Task { await store.removeTeslaAccount(account.id); checkState = .idle; if connected { await check() } }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { account in
-            Text(teslaActive && (tesla?.accountId == account.id || store.teslaAccounts.count == 1)
-                 ? "SPARC switches to the virtual car and forgets this sign-in."
-                 : "SPARC forgets this sign-in and its cars.")
-        }
-        .confirmationDialog(switchingTo.map { "Charge with \(name($0))?" } ?? "Charge with this Tesla?",
-                            isPresented: Binding(get: { switchingTo != nil }, set: { if !$0 { switchingTo = nil } }),
-                            titleVisibility: .visible, presenting: switchingTo) { car in
-            Button("Use \(name(car))") { Task { await store.useTeslaCar(car.id); checkState = store.errorMessage == nil ? .done : .failed } }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Nothing starts or stops charging.")
-        }
     }
 
     private var pageContent: some View {
@@ -93,6 +57,7 @@ struct TeslaConnectionSetupView: View {
                     if tesla.authorized { carCard }
                     if selectedCar != nil {
                         approvalCard
+                        homeAndWakeCard
                     }
                 }
             } else if !store.connectionsIsStale {
@@ -142,13 +107,21 @@ struct TeslaConnectionSetupView: View {
             .accessibilityElement(children: .combine).accessibilityIdentifier("tesla.account")
             HStack(spacing: 10) {
                 SPARCActionButton(title: "Switch account", symbol: "arrow.left.arrow.right", kind: .tinted, height: 46) {
-                    confirmSwitchAccount = true
+                    Task { await switchAccount() }
                 }
                 .disabled(unavailable || store.teslaAuthorizationInProgress)
                 .accessibilityIdentifier("tesla.switchAccount")
                 SPARCActionButton(title: "Remove", symbol: "xmark", kind: .danger, height: 46) { confirmRemove = true }
                     .disabled(unavailable)
                     .accessibilityIdentifier("tesla.remove")
+                    // On the button itself, so on a large iPhone or iPad the question points at what was tapped.
+                    .confirmationDialog("Remove Tesla?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                        Button("Remove Tesla", role: .destructive) { Task { await store.disconnectTesla(); checkState = .idle } }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text(teslaActive ? "SPARC switches to the virtual car and forgets your Tesla sign-in. Nothing changes on your car."
+                             : "SPARC forgets your Tesla sign-in. Nothing changes on your car.")
+                    }
             }
         }
     }
@@ -198,6 +171,18 @@ struct TeslaConnectionSetupView: View {
             .disabled(unavailable)
             .accessibilityLabel("Remove \(account.label)")
             .accessibilityIdentifier("tesla.removeAccount.\(account.id)")
+            .confirmationDialog("Remove \(account.label)?",
+                                isPresented: Binding(get: { removingAccount?.id == account.id }, set: { if !$0 { removingAccount = nil } }),
+                                titleVisibility: .visible) {
+                Button("Remove account", role: .destructive) {
+                    Task { await store.removeTeslaAccount(account.id); checkState = .idle; if connected { await check() } }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(teslaActive && (tesla?.accountId == account.id || store.teslaAccounts.count == 1)
+                     ? "SPARC switches to the virtual car and forgets this sign-in."
+                     : "SPARC forgets this sign-in and its cars.")
+            }
         }
     }
 
@@ -252,7 +237,7 @@ struct TeslaConnectionSetupView: View {
                     .accessibilityIdentifier("tesla.carsMessage")
                 SPARCActionButton(title: store.teslaHoldsSeveralAccounts ? "Add another account" : "Switch account",
                                   symbol: store.teslaHoldsSeveralAccounts ? "plus" : "arrow.left.arrow.right", kind: .primary, height: 50) {
-                    if store.teslaHoldsSeveralAccounts { Task { await addAccount() } } else { confirmSwitchAccount = true }
+                    Task { if store.teslaHoldsSeveralAccounts { await addAccount() } else { await switchAccount() } }
                 }
                 .disabled(unavailable)
                 .accessibilityIdentifier("tesla.noCarsSwitchAccount")
@@ -305,7 +290,7 @@ struct TeslaConnectionSetupView: View {
     }
 
     @ViewBuilder private var approvalCard: some View {
-        if tesla?.commandsReady == true {
+        if store.teslaKeyApproved {
             Label("SPARC can start and stop charging", systemImage: "checkmark.shield.fill")
                 .sparcFont(14, weight: .semibold).foregroundStyle(SPARCTheme.spark)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(16).sparcSurface(radius: 20)
@@ -316,6 +301,7 @@ struct TeslaConnectionSetupView: View {
                 if let url = tesla?.keyPairingURL {
                     SPARCActionButton(title: "Approve in Tesla app", symbol: "arrow.up.right", kind: .primary, height: 50) {
                         awaitingApproval = true
+                        store.watchTeslaApproval()
                         openURL(url)
                     }
                     .disabled(unavailable)
@@ -325,6 +311,86 @@ struct TeslaConnectionSetupView: View {
                     .disabled(unavailable).foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
                     .accessibilityIdentifier("tesla.checkApproval")
             }
+        }
+    }
+
+    /// Location (is the car home?) and waking are Tesla permissions the owner may have left out at sign-in.
+    @ViewBuilder private var homeAndWakeCard: some View {
+        if let tesla, tesla.authorized, let permissions = tesla.permissions, let car = selectedCar {
+            card {
+                Text("Home and waking").sparcFont(17, weight: .semibold).accessibilityAddTraits(.isHeader)
+                permissionRow(permissions.location, title: "Location",
+                              on: "SPARC can tell when your Tesla is home.",
+                              off: "Off. SPARC can't tell whether your Tesla is home.")
+                    .accessibilityIdentifier("tesla.permission.location")
+                permissionRow(permissions.wake, title: "Waking",
+                              on: "SPARC wakes your Tesla before a command you tap.",
+                              off: "Off. Wake your car in the Tesla app before you tap a command.")
+                    .accessibilityIdentifier("tesla.permission.wake")
+                if !permissions.location || !permissions.wake {
+                    SPARCActionButton(title: store.teslaAuthorizationInProgress ? "Finish signing in to Tesla" : "Allow in Tesla",
+                                      symbol: "arrow.up.right", kind: .tinted, height: 46,
+                                      busy: store.teslaAuthorizationInProgress) {
+                        Task { await store.authorizeTesla(freshSignIn: true); if connected { await check() } }
+                    }
+                    .disabled(unavailable || store.teslaAuthorizationInProgress)
+                    .accessibilityIdentifier("tesla.allowMore")
+                    Text("Sign in with the Tesla account that has \(name(car)) and allow Vehicle Location and Vehicle Commands. Tesla groups waking with unlocking and remote start in Vehicle Commands; SPARC only ever uses it to wake the car.")
+                        .sparcFont(12).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                if permissions.location { homeRow(tesla) }
+            }
+        }
+    }
+
+    private func permissionRow(_ allowed: Bool, title: String, on: String, off: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: allowed ? "checkmark.circle.fill" : "minus.circle")
+                .font(.system(size: 18)).foregroundStyle(allowed ? SPARCTheme.spark : SPARCTheme.muted)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).sparcFont(15, weight: .semibold)
+                Text(allowed ? on : off).sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(allowed ? "Allowed" : "Not allowed")
+    }
+
+    @ViewBuilder private func homeRow(_ tesla: ControllerConnections.Tesla) -> some View {
+        Rectangle().fill(SPARCTheme.line).frame(height: 1)
+        if tesla.homeSet == true {
+            HStack(spacing: 12) {
+                Image(systemName: "house.fill").foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Home saved").sparcFont(15, weight: .semibold)
+                    Text(homeStatus(tesla.chargeState)).sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("tesla.home")
+                Spacer(minLength: 8)
+                Button(store.pendingTeslaAction == .clearHome ? "Forgetting…" : "Forget") { Task { await store.teslaAction(.clearHome) } }
+                    .disabled(unavailable).foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
+                    .accessibilityIdentifier("tesla.clearHome")
+            }
+        } else {
+            SPARCActionButton(title: store.pendingTeslaAction == .setHome ? "Saving…" : "Set home to where your Tesla is now",
+                              symbol: "house", kind: .primary, height: 48, busy: store.pendingTeslaAction == .setHome) {
+                Task { await store.teslaAction(.setHome) }
+            }
+            .disabled(unavailable)
+            .accessibilityIdentifier("tesla.setHome")
+            Text("Do this while your Tesla is parked at home. The spot stays on your SPARC box; the app only learns whether the car is home.")
+                .sparcFont(12).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func homeStatus(_ reading: ControllerConnections.Tesla.ChargeState?) -> String {
+        switch reading?.atHome {
+        case true?: return "Your Tesla is home now."
+        case false?: return reading?.homeDistanceMeters.map { "Your Tesla is about \(SPARCFormat.distance(meters: $0)) away." } ?? "Your Tesla is away."
+        case nil: return reading?.asleep == true ? "Your Tesla is asleep; SPARC checks again when it wakes." : "SPARC checks each time it reads your Tesla."
         }
     }
 
@@ -364,9 +430,8 @@ struct TeslaConnectionSetupView: View {
 
     private func choose(_ car: ControllerConnections.Tesla.Vehicle) async {
         guard car.id != tesla?.vehicleId else { return }
-        // The Pi changes car only while the virtual car charges, so a switch between Teslas asks first.
-        if teslaActive { switchingTo = car; return }
-        await store.selectTeslaVehicle(car.id)
+        // While a Tesla charges, switching goes through the virtual car on the Pi; useTeslaCar does that.
+        if teslaActive { await store.useTeslaCar(car.id) } else { await store.selectTeslaVehicle(car.id) }
         checkState = store.errorMessage == nil ? .done : .failed
     }
 
@@ -394,7 +459,6 @@ struct ChargingCarSwitcher: View {
     var offersTeslaSetup = true
     /// False shows only the Tesla SPARC has chosen, for screens that list the cars themselves.
     var listsEveryTesla = true
-    @State private var pending: Choice?
     @State private var failure: String?
 
     private var tesla: ControllerConnections.Tesla? { store.connections?.tesla }
@@ -431,33 +495,12 @@ struct ChargingCarSwitcher: View {
             }
         }
         .padding(16).sparcSurface(radius: 20)
-        .confirmationDialog(pending.map { "Charge with \(title($0))?" } ?? "Change car?",
-                            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
-                            titleVisibility: .visible, presenting: pending) { choice in
-            Button("Use \(title(choice))") {
-                pending = nil
-                Task { await switchTo(choice) }
-            }
-            Button("Cancel", role: .cancel) { pending = nil }
-        } message: { choice in
-            Text(message(for: choice))
-        }
     }
 
     private func title(_ choice: Choice) -> String {
         switch choice {
         case .virtual: return virtualName
         case .tesla(let car): return car.name(among: allTeslas)
-        }
-    }
-
-    private func message(for choice: Choice) -> String {
-        switch choice {
-        case .virtual: return "Every screen will show the virtual car again. Nothing is sent to your Tesla."
-        case .tesla(let car) where store.activeConnectionMode == .tesla && car.id != tesla?.vehicleId:
-            return "Every screen will show \(car.name(among: allTeslas)). If it hasn't approved SPARC yet, the virtual car charges until you approve it in the Tesla app."
-        case .tesla:
-            return "Every screen will show your Tesla. The virtual car's schedule pauses and its history stays with it."
         }
     }
 
@@ -494,7 +537,8 @@ struct ChargingCarSwitcher: View {
         return Button {
             guard !active else { return }
             failure = nil
-            pending = choice
+            // Picking a car is the choice; nothing starts or stops charging, so there is nothing to confirm.
+            Task { await switchTo(choice) }
         } label: {
             row(title: title(choice), subtitle: subtitle(choice), symbol: choice == .virtual ? "car.side" : "bolt.car",
                 trailing: active ? "checkmark.circle.fill" : "circle", active: active)
@@ -523,7 +567,7 @@ struct ChargingCarSwitcher: View {
     private func switchTo(_ choice: Choice) async {
         switch choice {
         case .tesla(let car): await store.useTeslaCar(car.id)
-        case .virtual: await store.activateConnection(.virtual)
+        case .virtual: store.cancelTeslaActivation(); await store.activateConnection(.virtual)
         }
         failure = store.errorMessage.map(TeslaMessage.friendly)
     }
@@ -565,151 +609,347 @@ enum TeslaMessage {
     }
 }
 
-private struct TeslaVehicleReading: View {
-    let reading: ControllerConnections.Tesla.ChargeState
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("\(Int(reading.batteryPercent.rounded()))% · \(reading.pluggedIn ? "Plugged in" : "Unplugged") · \(SPARCFormat.decimal(reading.powerKW)) kW")
-                .sparcFont(18, weight: .semibold).monospacedDigit()
-            Text(reading.state.capitalized).foregroundStyle(SPARCTheme.muted)
-            Text("Updated \(reading.updatedAt.formatted(date: .abbreviated, time: .shortened))")
-                .sparcFont(12).foregroundStyle(SPARCTheme.muted)
-            if reading.stale == true { Text("May be out of date.").foregroundStyle(SPARCTheme.warning) }
-        }.accessibilityElement(children: .combine)
+/// Measurements for the Tesla profile being viewed, including before it takes over charging.
+struct TeslaChargingPresentation {
+    private let reading: ControllerConnections.Tesla.ChargeState?
+    private let isCurrent: Bool
+    /// The car is asleep: its last report still says how it was left (it can't be plugged in without waking).
+    let isAsleep: Bool
+    private let canWake: Bool
+    private let controllerConnected: Bool
+    private let controllerConnecting: Bool
+    /// The Pi's routine view of this Tesla (target, deadline, waiting or paused), as for the virtual car.
+    private let routine: ChargeSnapshot?
+    private let now: Date
+
+    @MainActor init(store: AppStore) {
+        let reading = store.profileTeslaReading
+        self.reading = reading
+        routine = store.teslaRoutineSnapshot
+        now = store.currentDate()
+        // Check a vehicle timestamp between full settings reads. For timestamps assigned by
+        // the Pi, rely on the Pi's stale flag because its clock may differ from this phone's.
+        let expired = reading.map { reading in
+            reading.timestampSource == "vehicle"
+                && !(-5...120).contains(store.currentDate().timeIntervalSince(reading.updatedAt))
+        } ?? false
+        isCurrent = reading != nil && !store.connectionsIsStale && reading?.stale != true && !expired
+        isAsleep = reading?.asleep == true && !store.connectionsIsStale
+        canWake = store.connections?.tesla.permissions?.wake == true
+        controllerConnected = store.isControllerConnected
+        controllerConnecting = store.isReconnecting
+    }
+
+    var state: ChargeState {
+        guard isCurrent || isAsleep, let reading else { return .offline }
+        if !reading.pluggedIn { return .unplugged }
+        let reportedState = reading.state.lowercased()
+        // The routine tells a car waiting for its window from one the owner paused; the car says "Stopped" for both.
+        if let routine, isCurrent, routine.state != .offline { return routine.state }
+        if reportedState == "stopped" { return .paused }
+        return ChargeState(rawValue: reportedState) ?? .offline
+    }
+    var batteryPercent: Int? { reading.map { Int($0.batteryPercent.rounded()) } }
+    var isLastReading: Bool { reading != nil && !isCurrent }
+    /// Away from the home saved on the Pi (nil when SPARC can't tell).
+    var atHome: Bool? { isCurrent ? reading?.atHome : nil }
+    /// Something the owner has to do before SPARC can charge: plug in, or come home. Shown with a warning sign.
+    var needsAttention: Bool { state == .unplugged || atHome == false }
+    var powerKW: Double? { isCurrent ? reading?.powerKW : nil }
+    var energyKWh: Double? {
+        guard isCurrent, let value = reading?.energyAddedKWh, (0...500).contains(value) else { return nil }
+        return value
+    }
+    var remainingMinutes: Int? {
+        guard isCurrent, let value = routine?.remainingMinutes ?? reading?.remainingMinutes, (0...10_080).contains(value) else { return nil }
+        return value
+    }
+    var targetPercent: Int? {
+        if let routine { return routine.targetPercent }
+        guard let value = reading?.targetPercent, (50...100).contains(value) else { return nil }
+        return Int(value.rounded())
+    }
+    var title: String {
+        if isAsleep { return "Asleep · " + (state == .unplugged ? "not plugged in" : state == .complete ? "charge complete" : "not charging") }
+        if atHome == false && state != .charging { return "Away from home" }
+        switch state {
+        case .charging: return "Charging now"
+        case .waiting: return routine == nil ? "Waiting to charge" : routine?.smartCharging == true ? "Waiting for a better time" : "Waiting for scheduled start"
+        case .paused: return routine == nil ? "Charging stopped" : "Paused"
+        case .complete: return "Charge complete"
+        case .unplugged: return reading?.parked == false ? "Not plugged in" : "Parked · not charging"
+        case .offline:
+            if controllerConnecting { return "Connecting to SPARC…" }
+            return isLastReading ? "Showing last battery reading" : "Tesla reading unavailable"
+        }
+    }
+    var detail: String {
+        if isAsleep, let reading {
+            let last = "Last report \(SPARCFormat.time(reading.updatedAt)). "
+            if state == .unplugged { return last + "Plug it in to start charging." }
+            return last + (canWake ? "SPARC wakes it when you tap a command." : "Open the Tesla app to wake it.")
+        }
+        if atHome == false && state != .charging {
+            let away = reading?.homeDistanceMeters.map { "About \(SPARCFormat.distance(meters: $0)) away. " } ?? ""
+            return away + "SPARC starts and stops charging only at home."
+        }
+        switch state {
+        case .charging:
+            return remainingMinutes.map { $0 > 0 ? "\(SPARCFormat.duration($0)) remaining" : "The Tesla is charging." }
+                ?? "The Tesla is charging."
+        case .waiting:
+            guard let routine else { return "Start charging whenever you're ready." }
+            let start = routine.nextChargeAt ?? routine.windowStart
+            return start > now ? "Your schedule starts it at \(SPARCFormat.time(start)), ready by \(SPARCFormat.time(routine.readyBy)). Charge now to start sooner."
+                : "Your schedule has it ready by \(SPARCFormat.time(routine.readyBy)). Charge now to start sooner."
+        case .paused:
+            return routine == nil ? "Start charging whenever you're ready." : "Charging is paused. Choose Charge now to continue."
+        case .complete:
+            if let routine { return "Already at \(routine.targetPercent)%. Your charging target has been reached." }
+            return targetPercent.map { "Already at its \($0)% limit. No need to charge." } ?? "The Tesla has finished charging."
+        case .unplugged: return "Plug it in to start charging."
+        case .offline:
+            return controllerConnected ? "Pull down to refresh. If the car is asleep, open the Tesla app first."
+                : "Connect to your SPARC box to get a reading."
+        }
     }
 }
 
-/// The real car has manual controls; virtual session totals and schedules do not apply.
-struct TeslaManualChargingView: View {
-    @EnvironmentObject private var store: AppStore
-    @State private var pendingCommand: TeslaChargeCommand?
-    @State private var chargeLimit = 80
-    @State private var showSetup = false
-    var onSettings: (() -> Void)? = nil
+extension AppStore {
+    func refreshTeslaChargingScreen() async {
+        if connectionsIsStale { await refresh() }
+        if !connectionsIsStale { await refreshProfileTesla() }
+    }
+}
 
-    private var unavailable: Bool { store.busy || !store.canSendTeslaCommands }
+struct TeslaActivationControl: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.openURL) private var openURL
+
+    /// Readings update by themselves (and on pull-down). The only step left to the owner is Tesla's own approval,
+    /// after which the car takes over without another tap.
+    var body: some View {
+        let id = store.profileTeslaID ?? ""
+        let selected = !id.isEmpty && id == store.connections?.tesla.vehicleId
+        if store.activeConnectionMode == .tesla && selected {
+            EmptyView()
+        } else if store.teslaKeyApproved && selected {
+            SPARCActionButton(title: "Charge with this Tesla", symbol: "bolt.car", kind: .primary, height: 52, busy: store.busy) {
+                Task { await store.useTeslaCar(id) }
+            }
+            .disabled(store.busy || store.connectionsIsStale)
+            .accessibilityIdentifier("tesla.useForCharging")
+        } else if selected {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    if store.isWaitingForTeslaApproval { ProgressView().tint(SPARCTheme.spark) }
+                    Text(store.isWaitingForTeslaApproval ? "Waiting for Tesla's approval…" : "One step left: approve SPARC in the Tesla app")
+                        .sparcFont(16, weight: .semibold)
+                }
+                Text("SPARC switches to your Tesla by itself as soon as you approve it.")
+                    .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+                if let url = store.connections?.tesla.keyPairingURL {
+                    SPARCActionButton(title: "Open the Tesla app", symbol: "arrow.up.right", kind: .tinted, height: 48) {
+                        store.waitForTeslaApproval(of: id)
+                        openURL(url)
+                    }
+                    .accessibilityIdentifier("tesla.approveKey")
+                }
+            }
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading).sparcSurface(radius: 20)
+        }
+    }
+}
+
+struct TeslaChargeActionButton: View {
+    @EnvironmentObject private var store: AppStore
+    var height: CGFloat = 56
+
+    private var isCharging: Bool { store.profileTeslaReading?.state.lowercased() == "charging" }
+
+    /// One button that matches what the car is doing: Stop while it charges, Start otherwise. It is always there:
+    /// a tap sends at once when it can work, and otherwise says why (not plugged in, away, already charged).
+    var body: some View {
+        let pending = store.pendingAction
+        if isCharging || pending == .teslaStop {
+            SPARCActionButton(title: pending == .teslaStop ? "Stopping…" : "Stop charging", symbol: "stop.fill", kind: .danger,
+                              height: height, busy: pending == .teslaStop) {
+                Task { await store.requestTeslaCommand(.stop) }
+            }
+            .disabled(store.busy)
+            .accessibilityIdentifier("tesla.stopCharging")
+        } else {
+            SPARCActionButton(title: pending == .teslaStart ? "Starting…" : "Start charging", symbol: "bolt.fill", kind: .primary,
+                              height: height, busy: pending == .teslaStart) {
+                Task { await store.requestTeslaCommand(.start) }
+            }
+            .disabled(store.busy)
+            .opacity(store.teslaCommandProblem(.start) != nil && pending != .teslaStart ? 0.6 : 1)
+            .accessibilityIdentifier("tesla.startCharging")
+            .accessibilityHint(store.teslaCommandProblem(.start)?.title ?? "")
+        }
+    }
+}
+
+struct TeslaChargeLimitControl: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var chargeLimit = 80
+    @State private var limitSend: Task<Void, Never>?
+    @State private var isSendingLimit = false
+
+    private var unavailable: Bool { store.busy || isSendingLimit }
 
     var body: some View {
-        ScrollView { pageContent }
-        .scrollIndicators(.hidden).background(SPARCTheme.background)
-        .sheet(isPresented: $showSetup) { setupSheet }
-        .confirmationDialog(commandDialogTitle, isPresented: commandDialogPresented, titleVisibility: .visible) {
-            commandDialogActions
-        } message: { commandDialogMessage }
-    }
-
-    private var pageContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            header
-            selectedProvider
-            vehicleReading
-            refreshControl
-            if store.activeConnectionMode != .tesla || store.profileTeslaID != store.connections?.tesla.vehicleId {
-                SPARCActionButton(title: "Enable charging for this Tesla", symbol: "bolt.car", kind: .tinted, height: 50) {
-                    Task { await store.useTeslaCar(store.profileTeslaID ?? "") }
-                }.disabled(store.busy || store.connections?.tesla.commandsReady != true || store.profileTeslaID != store.connections?.tesla.vehicleId)
+        HStack(spacing: 12) {
+            Stepper(onIncrement: chargeLimit < 100 ? { changeLimit(by: 5) } : nil,
+                    onDecrement: chargeLimit > 50 ? { changeLimit(by: -5) } : nil) {
+                HStack(spacing: 8) {
+                    Text("Charge limit").sparcFont(16, weight: .semibold)
+                    Text(carLimit == nil ? "—" : "\(chargeLimit)%").sparcFont(16, weight: .semibold).monospacedDigit().foregroundStyle(SPARCTheme.spark)
+                    if isSendingLimit || store.pendingAction == .teslaLimit {
+                        ProgressView().controlSize(.small).tint(SPARCTheme.spark)
+                    }
+                }
             }
-            commandControls
-            limitControl
-            feedback
-            Button("Tesla account and cars") { showSetup = true }
+            .disabled(carLimit == nil || unavailable)
+            .accessibilityIdentifier("tesla.chargeLimit")
         }
-        .padding(16).padding(.bottom, 24)
-        .frame(maxWidth: 640).frame(maxWidth: .infinity)
+        .padding(16).sparcSurface(radius: 22)
+        .onAppear { syncChargeLimit() }
+        .onChange(of: carLimit) { _, _ in if limitSend == nil { syncChargeLimit() } }
+        .onDisappear { limitSend?.cancel(); limitSend = nil }
     }
 
-    private var header: some View {
-        HStack {
-            Text("Tesla charging").sparcFont(30, weight: .bold).accessibilityAddTraits(.isHeader)
-            Spacer()
-            if let onSettings {
-                Button(action: onSettings) { Image(systemName: "gearshape").frame(width: 44, height: 44) }
-                    .accessibilityLabel("Settings").accessibilityIdentifier("home.settings")
+    private var carLimit: Int? {
+        guard let target = store.profileTeslaReading?.targetPercent, target.isFinite else { return nil }
+        guard (50...100).contains(target) else { return nil }
+        return Int(target.rounded())
+    }
+
+    private func syncChargeLimit() {
+        if let carLimit { chargeLimit = carLimit }
+    }
+
+    /// Coalesce taps before sending, including a partial step from 98% to 100%.
+    private func changeLimit(by step: Int) {
+        guard !unavailable, let carLimit else { return }
+        let value = min(100, max(50, chargeLimit + step))
+        if let problem = store.teslaCommandProblem(.setLimit, value: value) {
+            store.teslaProblem = problem
+            return
+        }
+        chargeLimit = value
+        limitSend?.cancel()
+        limitSend = nil
+        guard value != carLimit else { return }
+        let profileID = store.activeCarProfileID
+        limitSend = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+            await store.waitUntilIdle()
+            guard !Task.isCancelled else { return }
+            limitSend = nil
+            guard store.activeCarProfileID == profileID, store.canSendTeslaCommands,
+                  value == chargeLimit, value != self.carLimit, self.carLimit != nil else {
+                syncChargeLimit()
+                return
             }
+            // Keep the control disabled until the command and its readback finish.
+            isSendingLimit = true
+            defer { isSendingLimit = false }
+            await store.sendTeslaCommand(.setLimit, value: value)
+            if store.errorMessage != nil { syncChargeLimit() }
         }
     }
+}
 
-    private var selectedProvider: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(store.activeConnectionMode == .tesla && store.profileTeslaID == store.connections?.tesla.vehicleId ? "Charging with your Tesla" : "Tesla profile").sparcFont(14, weight: .semibold).foregroundStyle(SPARCTheme.spark)
-                .accessibilityIdentifier("tesla.controlsProvider")
-            Text(store.chargingCarName).sparcFont(22, weight: .semibold)
-        }
+/// What a Tesla needs before SPARC can charge it, at a glance: plugged in, at home, parked or asleep.
+struct TeslaConditionsRow: View {
+    @EnvironmentObject private var store: AppStore
+
+    struct Item: Identifiable, Equatable {
+        enum Tone { case good, warn, neutral }
+        let id: String
+        let text: String
+        let symbol: String
+        let tone: Tone
     }
 
-    @ViewBuilder private var vehicleReading: some View {
-        if let reading = store.profileTeslaReading {
-            TeslaVehicleReading(reading: reading).padding(16).frame(maxWidth: .infinity, alignment: .leading).sparcSurface(radius: 20)
-        } else {
-            Text("No battery reading yet.")
-                .foregroundStyle(SPARCTheme.muted)
-        }
-    }
-
-    private var refreshControl: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            SPARCActionButton(title: "Refresh Tesla", symbol: "arrow.clockwise", kind: .tinted, height: 52, busy: store.busy) {
-                Task { await refreshTesla() }
-            }.disabled(store.busy || store.isDemo)
-                .accessibilityIdentifier("tesla.refreshReading")
-            if store.connections?.tesla.commandsReady != true || store.connectionsIsStale {
-                Text(store.connections?.tesla.commandsReady != true ? "You can view this car and its history. Approve SPARC's key in the Tesla app to enable charging controls." : "Tap Refresh, or open the Tesla app to wake the car.")
-                    .sparcFont(13).foregroundStyle(SPARCTheme.warning)
+    var body: some View {
+        if let reading = store.profileTeslaReading, !store.connectionsIsStale {
+            let items = Self.items(reading, tesla: store.connections?.tesla)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { ForEach(items) { chip($0) }; Spacer(minLength: 0) }
+                VStack(alignment: .leading, spacing: 6) { ForEach(items) { chip($0) } }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("tesla.conditions")
         }
     }
 
-    private var commandControls: some View {
-        VStack(spacing: 16) {
-            SPARCActionButton(title: "Start charging", symbol: "bolt.fill", kind: .primary, height: 54) { pendingCommand = .start }
-                .disabled(unavailable).opacity(unavailable ? 0.45 : 1).accessibilityIdentifier("tesla.startCharging")
-            SPARCActionButton(title: "Stop charging", symbol: "pause.fill", kind: .tinted, height: 54) { pendingCommand = .stop }
-                .disabled(unavailable).opacity(unavailable ? 0.45 : 1).accessibilityIdentifier("tesla.stopCharging")
-        }
-    }
-
-    private var limitControl: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Stepper("Charge limit · \(chargeLimit)%", value: $chargeLimit, in: 50...100, step: 5)
-                .disabled(unavailable).accessibilityIdentifier("tesla.chargeLimit")
-            Button("Send \(chargeLimit)% limit to Tesla") { pendingCommand = .setLimit }.disabled(unavailable)
-        }.padding(16).sparcSurface(radius: 20)
-    }
-
-    @ViewBuilder private var feedback: some View {
-        if let message = store.teslaCommandMessage { Text(message).sparcFont(13).foregroundStyle(SPARCTheme.spark) }
-        if let error = store.errorMessage { Text(TeslaMessage.friendly(error)).sparcFont(13).foregroundStyle(SPARCTheme.dangerText) }
-    }
-
-    private var setupSheet: some View {
-        NavigationStack {
-            TeslaConnectionSetupView()
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showSetup = false } } }
-        }.preferredColorScheme(.dark)
-    }
-
-    private var commandDialogTitle: String { pendingCommand?.title ?? "Tesla command" }
-
-    private var commandDialogPresented: Binding<Bool> {
-        Binding(get: { pendingCommand != nil }, set: { if !$0 { pendingCommand = nil } })
-    }
-
-    @ViewBuilder private var commandDialogActions: some View {
-        if let command = pendingCommand {
-            Button(command == .setLimit ? "Set Tesla limit to \(chargeLimit)%" : command.title) {
-                Task { await store.sendTeslaCommand(command, value: command == .setLimit ? chargeLimit : nil) }
+    static func items(_ reading: ControllerConnections.Tesla.ChargeState, tesla: ControllerConnections.Tesla?) -> [Item] {
+        var items: [Item] = []
+        items.append(reading.pluggedIn
+            ? Item(id: "plug", text: "Plugged in", symbol: "powerplug.fill", tone: .good)
+            : Item(id: "plug", text: "Not plugged in", symbol: "exclamationmark.triangle.fill", tone: .warn))
+        if reading.asleep != true {
+            if reading.atHome == true {
+                items.append(Item(id: "place", text: "At home", symbol: "house.fill", tone: .good))
+            } else if reading.atHome == false {
+                items.append(Item(id: "place", text: "Away from home", symbol: "exclamationmark.triangle.fill", tone: .warn))
+            } else if tesla?.permissions?.location == false {
+                items.append(Item(id: "place", text: "Location off", symbol: "location.slash", tone: .neutral))
+            } else if tesla?.homeSet == false {
+                items.append(Item(id: "place", text: "Home not set", symbol: "house", tone: .neutral))
             }
         }
-        Button("Cancel", role: .cancel) { pendingCommand = nil }
+        if reading.asleep == true {
+            items.append(Item(id: "car", text: "Asleep", symbol: "moon.zzz.fill", tone: .neutral))
+        } else if reading.parked == true {
+            items.append(Item(id: "car", text: "Parked", symbol: "p.circle.fill", tone: .neutral))
+        } else if reading.parked == false {
+            items.append(Item(id: "car", text: "Driving", symbol: "car.side", tone: .neutral))
+        }
+        return items
     }
 
-    private var commandDialogMessage: some View {
-        Text("Sends a real charging command to \(store.connections?.tesla.vehicleName ?? "your selected Tesla").")
+    private func chip(_ item: Item) -> some View {
+        let color: Color = switch item.tone {
+        case .good: SPARCTheme.spark
+        case .warn: SPARCTheme.warning
+        case .neutral: Color(white: 0.78)
+        }
+        return HStack(spacing: 5) {
+            Image(systemName: item.symbol).font(.system(size: 11, weight: .bold)).accessibilityHidden(true)
+            Text(item.text).sparcFont(12, weight: .semibold)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 10).frame(minHeight: 28)
+        .background(color.opacity(item.tone == .neutral ? 0.08 : 0.12), in: Capsule())
+        .overlay(Capsule().stroke(color.opacity(0.28)))
+        .fixedSize()
+        .accessibilityIdentifier("tesla.condition.\(item.id)")
     }
+}
 
-    private func refreshTesla() async {
-        if store.connectionsIsStale { await store.refresh() }
-        if !store.connectionsIsStale { await store.refreshProfileTesla() }
+struct TeslaCommandFeedback: View {
+    @EnvironmentObject private var store: AppStore
+    var showsError = false
+
+    var body: some View {
+        if showsError, let error = store.errorMessage {
+            Text(TeslaMessage.friendly(error)).sparcFont(13).foregroundStyle(SPARCTheme.dangerText)
+        } else if store.pendingTeslaAction == .wake || (store.isPending(.teslaStart, .teslaStop, .teslaLimit)
+                                                         && store.profileTeslaReading?.asleep == true) {
+            Text("Waking your Tesla… this can take up to half a minute.")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                .accessibilityIdentifier("tesla.waking")
+        } else if store.isPending(.teslaStart, .teslaStop, .teslaLimit) {
+            Text("Sending to your Tesla…")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                .accessibilityIdentifier("tesla.waking")
+        } else if let message = store.teslaCommandMessage {
+            Text(message).sparcFont(13).foregroundStyle(SPARCTheme.spark)
+        }
     }
 }
 
@@ -827,7 +1067,8 @@ struct ConnectionView: View {
     private var look: ConnectionLook {
         if store.isDemo { return .connected }
         guard controller != nil else { return .none }
-        if store.snapshot.state != .offline { return .connected }
+        if store.isReconnecting { return .reconnecting }
+        if store.isControllerConnected { return .connected }
         return working ? .reconnecting : .offline
     }
 
@@ -847,7 +1088,7 @@ struct ConnectionView: View {
     private var statusText: String {
         switch look {
         case .connected: "Connected"
-        case .reconnecting: "Reconnecting…"
+        case .reconnecting: "Connecting…"
         case .offline, .none: "Not connected"
         }
     }
@@ -886,6 +1127,7 @@ struct ConnectionView: View {
                 case .connected:
                     facts.padding(.top, 20)
                     if !piFacts.isEmpty { piFactsRow.padding(.top, 10) }
+                    if let offset = store.controllerClockOffset { clockWarning(offset).padding(.top, 10) }
                     syncButton.padding(.top, 12)
                 case .reconnecting:
                     reconnectingCard.padding(.top, 20)
@@ -914,12 +1156,6 @@ struct ConnectionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(SPARCTheme.background, for: .navigationBar)
         .navigationDestination(isPresented: $showSetup) { ControllerSetupView() }
-        .confirmationDialog("Forget this controller?", isPresented: $confirmForget, titleVisibility: .visible) {
-            Button("Forget controller", role: .destructive) { forget() }
-            Button("Keep it", role: .cancel) {}
-        } message: {
-            Text("The Pi keeps its schedule. You can reconnect any time.")
-        }
         .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: look)
         .task {
             // Fresh Pi facts each time the screen opens, but only while the controller is reachable.
@@ -970,7 +1206,7 @@ struct ConnectionView: View {
             }
             ConnectionFactTile(title: "Last sync") {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(working ? "Syncing" : SPARCFormat.ago(store.snapshot.updatedAt, now: context.date))
+                    Text(working ? "Syncing" : store.lastSync.map { SPARCFormat.ago($0, now: context.date) } ?? "Not yet")
                         .sparcFont(20, weight: .bold).tracking(-0.4).monospacedDigit()
                         .foregroundStyle(working ? SPARCTheme.spark : .white)
                         .lineLimit(1).minimumScaleFactor(0.7)
@@ -1092,6 +1328,26 @@ struct ConnectionView: View {
         .accessibilityIdentifier("connection.chargingProvider")
     }
 
+    /// A Pi with no internet keeps whatever time it had when it last shut down, and plans tonight's
+    /// charging by that clock. Say so plainly, with the fix.
+    private func clockWarning(_ offset: TimeInterval) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "clock.badge.exclamationmark").font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(SPARCTheme.warning)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text("Your SPARC box's clock is \(SPARCFormat.clockOffset(offset)), so it may charge at the wrong times. Connect it to Wi-Fi so it can set its clock.")
+                .sparcFont(13.5).foregroundStyle(Color(white: 0.79))
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sparcSurface(radius: 20)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("connection.clockWarning")
+    }
+
     private var nightNote: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "moon").font(.system(size: 15, weight: .semibold))
@@ -1140,6 +1396,12 @@ struct ConnectionView: View {
                     .buttonStyle(SPARCPressStyle())
                     .disabled(store.busy)
                     .accessibilityIdentifier("connection.forget")
+                    .confirmationDialog("Forget this controller?", isPresented: $confirmForget, titleVisibility: .visible) {
+                        Button("Forget controller", role: .destructive) { forget() }
+                        Button("Keep it", role: .cancel) {}
+                    } message: {
+                        Text("The Pi keeps its schedule. You can reconnect any time.")
+                    }
                 }
             }
             .sparcSurface(radius: 22)
@@ -1166,24 +1428,16 @@ struct ConnectionView: View {
 
     // MARK: Actions
 
-    /// Refresh from the controller. A poll that is already running makes `refresh()` return at once,
-    /// so wait for the radio to settle and keep the spinner up long enough to read.
+    /// A manual sync awaits the shared refresh rather than interrupting its Bluetooth transaction.
     private func sync(announce message: String) async {
         guard !working else { return }
         working = true
-        let started = ContinuousClock.now
-        await store.refresh()
-        var waited = 0
-        while (manager.isWorking || manager.stage == .connecting) && !store.isDemo && waited < 60 {
-            try? await Task.sleep(for: .milliseconds(400))
-            waited += 1
-        }
-        // Pi facts ride the same Bluetooth link, so ask only once the controller has answered.
+        defer { working = false }
+        await store.refreshFromUser()
+        guard !Task.isCancelled, store.userRefreshMessage == nil else { return }
+        // Pi facts ride the same Bluetooth link, after canonical state has answered.
         if !store.isDemo, store.snapshot.state != .offline { await manager.refreshStatus() }
-        let minimum = Duration.milliseconds(700)
-        let elapsed = started.duration(to: .now)
-        if elapsed < minimum { try? await Task.sleep(for: minimum - elapsed) }
-        working = false
+        guard !Task.isCancelled else { return }
         if store.isDemo || store.snapshot.state != .offline { toast(message) }
     }
 

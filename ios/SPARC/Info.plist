@@ -71,7 +71,11 @@
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>SPARC reads the sleep event you choose to sync its bedtime and wake time to your paired Pi. Event names and other Calendar details stay on this iPhone.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>SPARC uses Bluetooth to find and securely set up your Raspberry Pi home controller.</string>
+	<string>SPARC uses Bluetooth to find and securely set up your Raspberry Pi home controller, and to reach it when your iPhone is nearby, including when you ask Siri.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_sparc._tcp</string>

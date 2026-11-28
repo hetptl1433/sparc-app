@@ -13,17 +13,25 @@ private struct InsightsSettingsPage<Content: View>: View {
     var glow: InsightsPageGlow = .none
     var bottomInset: CGFloat = insightsTabBarClearance
     @ViewBuilder var content: Content
+    @Environment(\.sparcTabBarTop) private var tabBarTop
+    @State private var pageBottom: CGFloat = 0
+
+    private var tabBarOverlap: CGFloat {
+        guard let tabBarTop, pageBottom > 0 else { return 0 }
+        return max(0, pageBottom - tabBarTop)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) { content }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, bottomInset)
+                .padding(.bottom, bottomInset + tabBarOverlap)
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { pageBottom = $0 }
         .background { backdrop }
     }
 
@@ -774,6 +782,8 @@ private struct BluetoothRune: Shape {
 
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @AppStorage("sparc.settings.showsDeveloper.v1") private var showsDeveloper = false
+    @State private var versionTaps = 0
     @AppStorage(SavingsComparison.storageKey) private var savingsComparison: SavingsComparison = .fixedPlan
     @EnvironmentObject private var provisioning: ProvisioningManager
     @Environment(\.sparcToast) private var toast
@@ -782,7 +792,8 @@ struct SettingsView: View {
         InsightsSettingsPage(bottomInset: 40) {
             insightsPageTitle("Settings")
             if let message = store.errorMessage { errorNotice(message).padding(.top, 14) }
-            vehicleCard.padding(.top, 18)
+            profileRow.padding(.top, 18)
+            vehicleCard.padding(.top, 12)
             sectionLabel("Connection")
             connectionRow
             sectionLabel("Your car")
@@ -791,7 +802,8 @@ struct SettingsView: View {
             chargingCard
             sectionLabel("Privacy")
             privacyCard
-            developerSection
+            // Demo and test controls stay out of an owner's way: tap the version five times to show them.
+            if showsDeveloper || store.isDemo { developerSection }
             footer.padding(.top, 28)
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -829,6 +841,32 @@ struct SettingsView: View {
         .background(SPARCTheme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(SPARCTheme.danger.opacity(0.35), lineWidth: 1))
         .accessibilityElement(children: .combine)
+    }
+
+    // MARK: Profile
+
+    /// Like the Apple Account row in iPhone Settings: the SPARC box's name, which the box keeps.
+    private var profileRow: some View {
+        NavigationLink { ProfileSettingsView() } label: {
+            HStack(spacing: 14) {
+                BoxAvatar(name: store.boxName, size: 52)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(store.boxName).sparcFont(18, weight: .bold).tracking(-0.2)
+                    Text("Name · Disconnect · Reset").sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color(white: 0.43)).accessibilityHidden(true)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .sparcSurface(radius: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .accessibilityLabel("\(store.boxName), profile")
+        .accessibilityIdentifier("settings.profile")
     }
 
     // MARK: Vehicle
@@ -885,12 +923,14 @@ struct SettingsView: View {
         case notPaired
         case connected(viaBluetooth: Bool)
         case offline
+        case reconnecting(viaBluetooth: Bool)
         case standby
     }
 
     private var link: ControllerLinkState {
         guard let controller = provisioning.savedController else { return .notPaired }
         if store.isDemo { return .standby }
+        if store.isReconnecting { return .reconnecting(viaBluetooth: controller.bluetoothPeripheralID != nil) }
         let reachable = store.snapshot.state != .offline && (store.hasLiveTelemetry || store.isControllerTest)
         return reachable ? .connected(viaBluetooth: controller.bluetoothPeripheralID != nil) : .offline
     }
@@ -905,8 +945,8 @@ struct SettingsView: View {
         switch link {
         case .notPaired:
             NavigationLink { ControllerSetupView() } label: {
-                connectionLabel(title: "Connect a controller",
-                                subtitle: "Pair your Raspberry Pi",
+                connectionLabel(title: "Connect your SPARC box",
+                                subtitle: "Set it up in about a minute",
                                 subtitleColor: SPARCTheme.muted, dot: nil, bluetooth: true)
             }
             .buttonStyle(SPARCPressStyle())
@@ -914,23 +954,31 @@ struct SettingsView: View {
         case .connected(let viaBluetooth):
             let how = viaBluetooth ? "Bluetooth" : "your home network"
             NavigationLink { ConnectionView() } label: {
-                connectionLabel(title: "Home controller",
+                connectionLabel(title: store.boxName,
                                 subtitle: "\(controllerLabel)Connected · \(how)",
                                 subtitleColor: SPARCTheme.mint, dot: SPARCTheme.spark, bluetooth: viaBluetooth)
             }
             .buttonStyle(SPARCPressStyle())
             .accessibilityIdentifier("settings.connection")
+        case .reconnecting(let viaBluetooth):
+            NavigationLink { ConnectionView() } label: {
+                connectionLabel(title: store.boxName,
+                                subtitle: "\(controllerLabel)Connecting…",
+                                subtitleColor: SPARCTheme.mint, dot: SPARCTheme.mint, bluetooth: viaBluetooth)
+            }
+            .buttonStyle(SPARCPressStyle())
+            .accessibilityIdentifier("settings.connection")
         case .offline:
             NavigationLink { ConnectionView() } label: {
-                connectionLabel(title: "Home controller",
-                                subtitle: "\(controllerLabel)Not connected",
+                connectionLabel(title: store.boxName,
+                                subtitle: "\(controllerLabel)Can't reach it · SPARC keeps trying",
                                 subtitleColor: SPARCTheme.warning, dot: SPARCTheme.warning, bluetooth: true)
             }
             .buttonStyle(SPARCPressStyle())
             .accessibilityIdentifier("settings.connection")
         case .standby:
             NavigationLink { ConnectionView() } label: {
-                connectionLabel(title: "Home controller",
+                connectionLabel(title: store.boxName,
                                 subtitle: "\(controllerLabel)Paired · not in use",
                                 subtitleColor: SPARCTheme.muted, dot: Color(white: 0.6), bluetooth: true)
             }
@@ -983,7 +1031,7 @@ struct SettingsView: View {
         if store.sleepCalendarStatus?.enabled == true {
             return store.sleepCalendarStatus?.nextWake.map { "Calendar · wake at " + SPARCFormat.time($0) } ?? "Calendar · waiting for a sleep event"
         }
-        if !store.isDemo, let campaign = store.campaign {
+        if let campaign = store.activeCampaign {
             return "\(campaign.nights) nights · \(campaign.targetBatteryPercent)% by \(SPARCFormat.time(SPARCFormat.clockDate(campaign.departureMinutes)))\(campaign.enabled ? "" : " · paused")"
         }
         let weekly = store.weekly
@@ -1017,19 +1065,32 @@ struct SettingsView: View {
         return "No charges yet"
     }
 
+    /// Test hardware stays out of an owner's way: the plug shows once one is set up, the
+    /// demo car while it is the chosen car, and both with developer settings shown.
+    private var showsSmartPlug: Bool {
+        showsDeveloper || store.isDemo || !(store.connections?.smartPlug.address ?? "").isEmpty
+    }
+    private var showsVirtualCar: Bool {
+        showsDeveloper || store.isDemo || store.selectedCarProfile == "virtual"
+    }
+
     private var chargingConnectionsCard: some View {
         VStack(spacing: 0) {
-            NavigationLink { SmartPlugSettingsView() } label: {
-                menuRow(symbol: "powerplug", title: "Smart Plug", subtitle: store.connections?.smartPlug.address ?? "Shelly Plug US Gen4")
-            }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("settings.smartPlug")
-            divider
             NavigationLink { TeslaCarSettingsView() } label: {
                 menuRow(symbol: "bolt.car", title: "Tesla", subtitle: teslaSubtitle)
             }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("settings.teslaCar")
-            divider
-            NavigationLink { VirtualCarSettingsView() } label: {
-                menuRow(symbol: "car.side", title: "Virtual Car", subtitle: store.connections.map { $0.virtual.model.title } ?? "Model, battery, plug")
-            }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("settings.virtualCar")
+            if showsVirtualCar {
+                divider
+                NavigationLink { VirtualCarSettingsView() } label: {
+                    menuRow(symbol: "car.side", title: "Virtual Car", subtitle: store.connections.map { $0.virtual.model.title } ?? "Model, battery, plug")
+                }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("settings.virtualCar")
+            }
+            if showsSmartPlug {
+                divider
+                NavigationLink { SmartPlugSettingsView() } label: {
+                    menuRow(symbol: "powerplug", title: "Smart Plug", subtitle: store.connections?.smartPlug.address ?? "Shelly Plug US Gen4")
+                }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("settings.smartPlug")
+            }
             if store.connections != nil, store.connectionsIsStale {
                 divider
                 Text("Last saved · connect to edit")
@@ -1054,8 +1115,8 @@ struct SettingsView: View {
     private var chargingCard: some View {
         VStack(spacing: 0) {
             Group {
-            if store.profileConnectionMode == .tesla {
-                NavigationLink { TeslaManualChargingView() } label: {
+            if store.teslaChargesManually {
+                NavigationLink { ChargingView() } label: {
                     menuRow(symbol: "bolt.car", title: "Tesla charging", subtitle: store.chargingCarName)
                 }
             } else {
@@ -1067,7 +1128,7 @@ struct SettingsView: View {
             .buttonStyle(SPARCPressStyle())
             .accessibilityIdentifier("settings.schedule")
             divider
-            if store.profileConnectionMode != .tesla {
+            if !store.teslaChargesManually {
                 NavigationLink { AppleSleepCalendarView() } label: {
                     menuRow(symbol: "moon.zzz", title: "Sleep calendar event", subtitle: "Use a Calendar event")
                 }
@@ -1162,6 +1223,14 @@ struct SettingsView: View {
             Text("SPARC").sparcFont(15, weight: .bold).tracking(0.3)
             Text(versionText).sparcFont(13).foregroundStyle(SPARCTheme.tertiary)
                 .padding(.horizontal, 16).frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    versionTaps += 1
+                    guard versionTaps >= 5 else { return }
+                    versionTaps = 0
+                    showsDeveloper.toggle()
+                    toast(showsDeveloper ? "Developer settings shown" : "Developer settings hidden")
+                }
             .accessibilityLabel(versionText.replacingOccurrences(of: " (", with: ", build ").replacingOccurrences(of: ")", with: ""))
             .accessibilityIdentifier("settings.version")
         }
@@ -1281,7 +1350,6 @@ private struct SmartPlugSettingsView: View {
     @State private var edited = false
     @State private var newerData = false
     @State private var saving = false
-    @State private var requestedPower: Bool?
     var body: some View {
         InsightsSettingsPage(bottomInset: 40) {
             HStack(spacing: 0) {
@@ -1362,9 +1430,9 @@ private struct SmartPlugSettingsView: View {
                         Text("Following the virtual car").foregroundStyle(SPARCTheme.muted)
                     } else {
                         HStack {
-                            Button("Turn outlet on") { requestedPower = true }
+                            Button("Turn outlet on") { Task { await store.setSmartPlugPower(on: true) } }
                             Spacer()
-                            Button("Turn outlet off") { requestedPower = false }
+                            Button("Turn outlet off") { Task { await store.setSmartPlugPower(on: false) } }
                         }.foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
                             .disabled(store.busy || store.connectionsIsStale || plug.verified != true)
                     }
@@ -1378,13 +1446,6 @@ private struct SmartPlugSettingsView: View {
             if !edited { load() }
             else if value?.address != originalAddress || value?.vehicleSource != originalSource { newerData = true }
         }
-        .confirmationDialog("Control the real Shelly outlet?", isPresented: Binding(get: { requestedPower != nil }, set: { if !$0 { requestedPower = nil } })) {
-            Button(requestedPower == true ? "Turn real outlet on" : "Turn real outlet off") {
-                guard let on = requestedPower else { return }; requestedPower = nil
-                Task { await store.setSmartPlugPower(on: on) }
-            }
-            Button("Cancel", role: .cancel) { requestedPower = nil }
-        } message: { Text("This switches the physical outlet.") }
         .task { await store.refresh() }
     }
     private func load() {
@@ -1398,6 +1459,224 @@ private struct TeslaCarSettingsView: View {
     var body: some View {
         TeslaConnectionSetupView()
             .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Profile
+
+/// The SPARC box's initials in a circle ("S" for SPARC).
+struct BoxAvatar: View {
+    var name: String?
+    var size: CGFloat = 46
+
+    var body: some View {
+        Group {
+            if let name, !BoxName.initials(name).isEmpty {
+                Text(BoxName.initials(name))
+                    .sparcFont(size * 0.33, weight: .bold).tracking(0.3)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            } else {
+                Image(systemName: "person.fill").font(.system(size: size * 0.38, weight: .semibold))
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(width: size, height: size)
+        .background(LinearGradient(colors: [Color(white: 28 / 255), Color(white: 11 / 255)], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
+        .overlay(Circle().stroke(Color(white: 42 / 255)))
+        .accessibilityHidden(true)
+    }
+}
+
+/// Settings → Profile. The SPARC box is the main device and keeps its name (SPARC until renamed); each
+/// phone is a remote. There's no account or sign-in: a phone pairs with the box's pairing code. "Log out"
+/// is disconnecting this phone, and "Reset" erases the box's settings while it stays paired.
+private struct ProfileSettingsView: View {
+    @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var provisioning: ProvisioningManager
+    @Environment(\.sparcToast) private var toast
+    @State private var name = ""
+    @State private var loaded = false
+    @State private var confirmDisconnect = false
+    @State private var confirmReset = false
+    @State private var showSetup = false
+    @State private var actionError: String?
+    @FocusState private var nameFocused: Bool
+
+    private var paired: Bool { store.hasPairedController }
+    private var cleaned: String? { BoxName.clean(name) }
+    private var changed: Bool { (cleaned ?? BoxName.defaultName) != store.boxName }
+    private var phones: Int? { store.registeredClients?.pairedCount }
+
+    var body: some View {
+        InsightsSettingsPage(bottomInset: 40) {
+            insightsPageTitle("Profile")
+            if let message = actionError ?? store.errorMessage { notice(message).padding(.top, 14) }
+            header.padding(.top, 18)
+
+            label("Name of your SPARC box")
+            nameCard
+            footnote("Every phone paired with your box, and the box's own screen, show this name. Leave it empty to go back to SPARC. There's no account to sign in to: a phone pairs with your box's pairing code.")
+
+            if paired {
+                label("This iPhone")
+                Button { actionError = nil; confirmDisconnect = true } label: {
+                    row(symbol: "iphone.slash", title: "Disconnect this iPhone",
+                        subtitle: phones.map { $0 == 1 ? "1 phone uses your SPARC box" : "\($0) phones use your SPARC box" } ?? "This iPhone forgets your SPARC box",
+                        busy: store.pendingAccountAction == .disconnect)
+                }
+                .buttonStyle(SPARCPressStyle())
+                .disabled(store.busy || store.pendingAccountAction != nil)
+                .accessibilityIdentifier("profile.disconnect")
+                .confirmationDialog("Disconnect this iPhone?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+                    Button("Disconnect", role: .destructive) { Task { await disconnect() } }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This iPhone forgets your SPARC box. The box keeps charging on its schedule, and other phones aren't changed. Pair again any time with the pairing code.")
+                }
+                footnote("Like logging out. Your SPARC box and its schedule aren't changed.")
+
+                label("SPARC box")
+                Button { actionError = nil; confirmReset = true } label: {
+                    row(symbol: "arrow.counterclockwise", title: "Reset SPARC",
+                        subtitle: "Erase its settings and start fresh", busy: store.pendingAccountAction == .reset)
+                }
+                .buttonStyle(SPARCPressStyle())
+                .disabled(store.busy || store.pendingAccountAction != nil || !store.isControllerConnected)
+                .accessibilityIdentifier("profile.reset")
+                .confirmationDialog("Reset SPARC?", isPresented: $confirmReset, titleVisibility: .visible) {
+                    Button("Erase and reset", role: .destructive) { Task { await reset() } }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This erases charging schedules and the routine, the virtual car's progress, the smart plug and every Tesla sign-in on your SPARC box, and names it SPARC again. SPARC stops controlling your car; nothing is sent to it. Wi-Fi, pairing and charging history stay, so your phones stay connected.")
+                }
+                footnote(store.isControllerConnected
+                         ? "Wi-Fi, pairing and charging history stay. You can also reset from the box's own screen: Settings, then its name."
+                         : "Connect to your SPARC box to reset it. You can also reset from the box's own screen: Settings, then its name.")
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $showSetup) { ControllerSetupView() }
+        .onAppear { if !loaded { name = store.boxName; loaded = true } }
+        // Another phone or the box's screen renamed it while this page was open.
+        .onChange(of: store.boxName) { _, value in if !nameFocused { name = value } }
+    }
+
+    private var header: some View {
+        HStack(spacing: 14) {
+            BoxAvatar(name: store.boxName, size: 64)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(store.boxName).sparcFont(20, weight: .bold).tracking(-0.3)
+                Text(paired ? "Your SPARC box. Your iPhone is its remote." : "Pair your SPARC box to name it")
+                    .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var nameCard: some View {
+        HStack(spacing: 10) {
+            TextField("", text: $name, prompt: Text(BoxName.defaultName).foregroundStyle(Color(white: 0.4)))
+                .sparcFont(17, weight: .semibold)
+                .textInputAutocapitalization(.words)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .focused($nameFocused)
+                .onSubmit { Task { await save() } }
+                .onChange(of: name) { _, value in
+                    if value.unicodeScalars.count > BoxName.maxLength * 2 { name = String(value.prefix(BoxName.maxLength * 2)) }
+                }
+                .accessibilityLabel("Name of your SPARC box")
+                .accessibilityIdentifier("profile.name")
+            if changed {
+                SPARCActionButton(title: "Save", kind: .primary, height: 40, busy: store.pendingAccountAction == .saveName) {
+                    Task { await save() }
+                }
+                .fixedSize()
+                .disabled(store.busy)
+                .accessibilityIdentifier("profile.saveName")
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(minHeight: 60)
+        .sparcSurface(radius: 22)
+        .animation(.snappy, value: changed)
+    }
+
+    private func save() async {
+        actionError = nil
+        nameFocused = false
+        guard changed else { return }
+        if let cleaned, BoxName.isTooLong(cleaned) { actionError = "Use a name of \(BoxName.maxLength) letters or fewer."; return }
+        if await store.renameBox(name) {
+            name = store.boxName
+            toast("Saved. Your box is now called \(store.boxName)")
+        }
+    }
+
+    private func disconnect() async {
+        await store.disconnectThisPhone()
+        provisioning.forget()
+        if provisioning.savedController == nil { showSetup = true }
+        else { actionError = provisioning.errorMessage ?? store.errorMessage ?? "Couldn't disconnect this iPhone. Try again." }
+    }
+
+    private func reset() async {
+        if await store.resetController() {
+            name = store.boxName
+            toast("SPARC is reset. Your phones stay connected")
+        }
+    }
+
+    private func label(_ title: String) -> some View {
+        Text(title)
+            .sparcFont(12, weight: .semibold).tracking(1)
+            .textCase(.uppercase)
+            .foregroundStyle(SPARCTheme.tertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 22).padding(.bottom, 8).padding(.horizontal, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text).sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 4).padding(.top, 8)
+    }
+
+    private func notice(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.circle").foregroundStyle(SPARCTheme.danger).accessibilityHidden(true)
+            Text(message).sparcFont(13).foregroundStyle(SPARCTheme.dangerText).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SPARCTheme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(SPARCTheme.danger.opacity(0.35), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func row(symbol: String, title: String, subtitle: String, busy: Bool) -> some View {
+        HStack(spacing: 14) {
+            Group {
+                if busy { ProgressView().tint(SPARCTheme.dangerText) }
+                else { Image(systemName: symbol).font(.system(size: 16, weight: .semibold)) }
+            }
+            .foregroundStyle(SPARCTheme.dangerText)
+            .frame(width: 36, height: 36)
+            .background(SPARCTheme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).sparcFont(15, weight: .semibold).foregroundStyle(SPARCTheme.dangerText)
+                Text(subtitle).sparcFont(12.5).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .sparcSurface(radius: 22)
+        .contentShape(Rectangle())
     }
 }
 
@@ -1449,6 +1728,10 @@ private struct SavingsComparisonView: View {
     }
 }
 
+enum SPARCPrivacyPolicy {
+    static let url = URL(string: "https://sparc-app-support.hetptl1433.chatgpt.site/privacy/")!
+}
+
 private struct PrivacyInformationView: View {
     var body: some View {
         InsightsSettingsPage(bottomInset: 40) {
@@ -1460,10 +1743,14 @@ private struct PrivacyInformationView: View {
                 privacyDivider
                 privacyItem("Pairing key", "Stored in the iPhone Keychain.")
                 privacyDivider
-                privacyItem("Optional Tesla account", "Credentials stay on your Pi.")
+                privacyItem("Optional Tesla account", "You sign in with Tesla. Authorization tokens are stored on your Pi.")
             }
             .sparcSurface(radius: 22)
             .padding(.top, 12)
+            Link("Privacy Policy", destination: SPARCPrivacyPolicy.url)
+                .foregroundStyle(SPARCTheme.spark)
+                .frame(minHeight: 44)
+                .padding(.top, 8)
         }
         .navigationBarTitleDisplayMode(.inline)
     }

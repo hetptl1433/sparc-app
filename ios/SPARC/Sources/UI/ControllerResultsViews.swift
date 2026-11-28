@@ -47,6 +47,7 @@ private enum ResultMetric: String, CaseIterable, Identifiable {
 private struct ResultsPage<Content: View>: View {
     let title: String
     var lazyContent = false
+    var headingID: String? = nil
     @ViewBuilder var content: Content
     var body: some View {
         ScrollView {
@@ -65,6 +66,7 @@ private struct ResultsPage<Content: View>: View {
     @ViewBuilder private var pageContents: some View {
         Text(title).sparcFont(30, weight: .bold).tracking(-0.9)
             .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier(headingID ?? "")
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--history-interface-test") {
             Text("INTERFACE TEST DATA").sparcFont(11, weight: .bold).foregroundStyle(SPARCTheme.warning)
@@ -304,7 +306,7 @@ struct ControllerSavingsView: View {
             if shown == .tesla { TeslaSavingsContent() } else { CombinedSavingsContent() }
         }
         .refreshable {
-            await store.refresh()
+            await store.refreshFromUser()
             if shown == .tesla { await store.refreshTeslaHistory() } else { await store.refreshCombinedSavings() }
         }
         .task(id: shown) { if shown == .tesla { await store.refreshTeslaHistory() } }
@@ -320,7 +322,7 @@ struct ControllerRecordsView: View {
             if shown == .tesla { TeslaSessionsContent(selected: $selected) } else { virtualSessions }
         }
         .refreshable {
-            await store.refresh()
+            await store.refreshFromUser()
             if shown == .tesla { await store.refreshTeslaHistory() }
         }
         .task { await store.refreshHistory() }
@@ -413,7 +415,7 @@ struct CampaignPlanView: View {
     @State private var saving = false
     @State private var saved = false
     var body: some View {
-        ResultsPage(title: "Your nightly schedule.") {
+        ResultsPage(title: "Your nightly schedule.", headingID: "plan.heading") {
             if let campaign = store.campaign {
                 Text("\(campaign.nights) nights · Day-ahead + live prices").sparcFont(16, weight: .semibold)
                 Text("\(resultDate(campaign.firstStart, "MMM d")) – \(resultDate(campaign.finalDeparture, "MMM d")) · Chicago time")
@@ -445,7 +447,7 @@ struct CampaignPlanView: View {
                     .accessibilityIdentifier("campaign.error")
             }
         }
-        .refreshable { await store.refresh() }
+        .refreshable { await store.refreshFromUser() }
         .onAppear { if draft == nil, let campaign = store.campaign { loadDraft(campaign) } }
         .onChange(of: store.campaign) { _, value in
             guard let value, !saving else { return }
@@ -499,13 +501,22 @@ struct CampaignPlanView: View {
                 .environment(\.timeZone, SPARCFormat.zone)
             DatePicker("Ready by morning", selection: clock(\.departureMinutes), displayedComponents: .hourAndMinute)
                 .environment(\.timeZone, SPARCFormat.zone)
-            Stepper("Start at \(draft?.initialBatteryPercent ?? 20)%", value: field(\.initialBatteryPercent, fallback: 20), in: 0...99)
+            if store.profileConnectionMode == .tesla {
+                // The routine charges the Tesla from its real battery; the virtual car's starting battery stays as saved.
+                LabeledContent("Battery now", value: store.teslaBatteryNow)
+                    .accessibilityIdentifier("campaign.batteryNow")
+            } else {
+                Stepper("Start at \(draft?.initialBatteryPercent ?? 20)%", value: field(\.initialBatteryPercent, fallback: 20), in: 0...99)
+            }
             Stepper("Target \(draft?.targetBatteryPercent ?? 80)%", value: field(\.targetBatteryPercent, fallback: 80), in: 50...100)
             Stepper("Screen sleeps after \(draft?.screenSleepMinutes ?? 5) min", value: field(\.screenSleepMinutes, fallback: 5), in: 1...120)
             SPARCActionButton(title: saved ? "Schedule saved" : "Save nightly schedule", symbol: "checkmark",
                               kind: .primary, height: 52, busy: store.busy) {
                 guard var update = draft else { return }
                 update.expectedRevision = store.campaign?.revision ?? update.expectedRevision
+                if store.profileConnectionMode == .tesla {
+                    update.initialBatteryPercent = min(update.initialBatteryPercent, update.targetBatteryPercent - 1)
+                }
                 saving = true
                 Task {
                     await store.saveCampaign(update)

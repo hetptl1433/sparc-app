@@ -3,11 +3,29 @@ import UIKit
 
 struct SPARCRootView: View {
     @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var provisioning: ProvisioningManager
+    @AppStorage(OnboardingState.doneKey) private var onboardingDone = false
     @State private var selectedTab: SPARCTab = .home
     @State private var sheet: HomeSheet?
     @State private var tabBarTop: CGFloat?
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
+        Group {
+            // First launch (and after the SPARC box is removed) shows setup instead of an empty, offline Home.
+            if OnboardingState.shows(done: onboardingDone, demo: store.isDemo) {
+                OnboardingView { selectedTab = .home; onboardingDone = true }
+                    .transition(.opacity)
+            } else {
+                mainBody
+            }
+        }
+        .onChange(of: provisioning.savedController == nil) { _, removed in
+            if removed && onboardingDone { OnboardingState.reset() }
+        }
+    }
+
+    private var mainBody: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 profileSelector
@@ -15,26 +33,14 @@ struct SPARCRootView: View {
                 Group {
                     switch selectedTab {
                     case .home:
-                        if store.profileConnectionMode == .tesla {
-                            TeslaManualChargingView(onSettings: { selectedTab = .settings })
-                        } else {
-                            HomeView(onSettings: { selectedTab = .settings },
+                        HomeView(onSettings: { selectedTab = .settings },
                                  onSchedule: { sheet = .schedule },
                                  onConnection: { sheet = .connection },
                                  onCharge: { selectedTab = .charge },
                                  onInsights: { selectedTab = .insights },
                                  onPlan: { selectedTab = .plan })
-                        }
                     case .charge: ChargingView(onPlan: { selectedTab = .plan }, onConnection: { sheet = .connection })
-                    case .plan:
-                        if store.profileConnectionMode == .tesla {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 16) {
-                                    Text("Tesla charging is manual").sparcFont(30, weight: .bold)
-                                    Button("Open Tesla setup") { sheet = .connection }
-                                }.padding(16)
-                            }
-                        } else { PlanView() }
+                    case .plan: PlanView(onTeslaControls: { selectedTab = .charge }, onConnection: { sheet = .connection })
                     case .insights: InsightsView()
                     case .settings:
                         NavigationStack {
@@ -50,6 +56,21 @@ struct SPARCRootView: View {
             }
             .padding(.top, topSafeAreaDeficit(geometry))
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+            // A Tesla command that can't work yet: the reason, and the one step that fixes it when there is one.
+            .alert(store.teslaProblem?.title ?? "", isPresented: Binding(get: { store.teslaProblem != nil && sheet == nil },
+                                                                         set: { if !$0 { store.teslaProblem = nil } }),
+                   presenting: store.teslaProblem) { problem in
+                if let fix = problem.fix {
+                    Button(fix.title) {
+                        if fix == .approveInTeslaApp, let url = store.connections?.tesla.keyPairingURL { openURL(url) }
+                        Task { await store.resolveTeslaProblem(fix) }
+                    }
+                    .accessibilityIdentifier("tesla.problemFix")
+                }
+                Button("OK", role: .cancel) { store.teslaProblem = nil }
+            } message: { problem in
+                Text(problem.message)
+            }
         }
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
@@ -85,6 +106,11 @@ struct SPARCRootView: View {
         .alert("Couldn't complete that", isPresented: Binding(get: { store.errorMessage != nil && sheet == nil && (selectedTab == .home || selectedTab == .charge) }, set: { if !$0 { store.errorMessage = nil } })) {
             Button("OK") { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "Please try again.") }
+        // A light tap when Charge now, Pause, Resume, End or a Tesla command goes through; the error buzz when it doesn't.
+        .sensoryFeedback(trigger: store.pendingAction) { old, new in
+            guard old != nil, new == nil else { return nil }
+            return store.errorMessage == nil ? .success : .error
+        }
         .preferredColorScheme(.dark)
         .tint(.white)
     }
@@ -237,7 +263,14 @@ private struct HomeView: View {
     var onPlan: () -> Void
 
     private var snapshot: ChargeSnapshot { store.snapshot }
-    private var state: ChargeState { store.snapshot.state }
+    private var tesla: TeslaChargingPresentation? {
+        store.profileConnectionMode == .tesla ? TeslaChargingPresentation(store: store) : nil
+    }
+    private var state: ChargeState { tesla?.state ?? snapshot.state }
+    private var batteryPercent: Int? {
+        if let tesla { return tesla.batteryPercent }
+        return store.showsTelemetry ? snapshot.batteryPercent : nil
+    }
     private var isCharging: Bool { state == .charging }
 
     var body: some View {
@@ -248,7 +281,8 @@ private struct HomeView: View {
                     header
                     pillRow.padding(.top, 10)
                     hero.padding(.top, 10)
-                    if store.smartNightStreak > 0 { streakCard.padding(.top, 12) }
+                    // The same page for every car. Only the virtual car keeps a smart-night streak.
+                    if tesla == nil, store.smartNightStreak > 0 { streakCard.padding(.top, 12) }
                     tiles.padding(.top, 10)
                     planCard.padding(.top, 10)
                 }
@@ -259,7 +293,10 @@ private struct HomeView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
-            .refreshable { await store.refresh() }
+            .refreshable {
+                if tesla != nil { await store.refreshTeslaChargingScreen() }
+                else { await store.refreshFromUser() }
+            }
         }
         .sheet(isPresented: $showChargeSheet) {
             ChargeNowSheet(details: chargeDetails, busy: store.busy, onCharge: startCharging, onWait: { showChargeSheet = false })
@@ -299,12 +336,8 @@ private struct HomeView: View {
             }
             Spacer(minLength: 0)
             Button(action: onSettings) {
-                Text("HP")
-                    .sparcFont(15, weight: .bold).tracking(0.3)
-                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                    .frame(width: 46, height: 46)
-                    .background(LinearGradient(colors: [Color(white: 28 / 255), Color(white: 11 / 255)], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
-                    .overlay(Circle().stroke(Color(white: 42 / 255)))
+                // The SPARC box's initials, from the name the owner gave it.
+                BoxAvatar(name: store.boxName, size: 46)
                     .frame(minWidth: 46, minHeight: 46)
                     .contentShape(Circle())
             }
@@ -335,7 +368,10 @@ private struct HomeView: View {
 
     // MARK: Pills
 
-    private var notConnected: Bool { state == .offline && !store.isDemo }
+    private var notConnected: Bool {
+        if tesla != nil { return !store.isControllerConnected }
+        return state == .offline && !store.isDemo
+    }
 
     private var pillRow: some View {
         ViewThatFits(in: .horizontal) {
@@ -345,12 +381,13 @@ private struct HomeView: View {
     }
 
     private var connectionPill: some View {
-        let connected = !notConnected
+        let connected = !notConnected && !store.isReconnecting
         let overBluetooth = connected && !store.isDemo && provisioning.savedController?.bluetoothPeripheralID != nil
         return Button(action: onConnection) {
             HStack(spacing: 8) {
                 SPARCStatusDot(color: connected ? SPARCTheme.spark : Color(white: 0.6), size: 8)
-                Text(connected ? "Home controller" : "Not connected")
+                if store.isReconnecting { ProgressView().controlSize(.mini).tint(SPARCTheme.sparkText) }
+                Text(store.isReconnecting ? "Connecting…" : (connected ? "SPARC connected" : "Can't reach SPARC"))
                 if overBluetooth {
                     BluetoothRune()
                         .stroke(SPARCTheme.spark, style: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
@@ -368,7 +405,7 @@ private struct HomeView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(SPARCPressStyle())
-        .accessibilityLabel(connected ? "Home controller, connected" : "Home controller, not connected")
+        .accessibilityLabel(store.isReconnecting ? "SPARC box, connecting" : (connected ? "SPARC box, connected" : "SPARC box, can't be reached"))
         .accessibilityHint("Opens connection details")
         .accessibilityIdentifier("home.connection")
     }
@@ -396,13 +433,18 @@ private struct HomeView: View {
         VStack(alignment: .leading, spacing: 0) {
             heroHeader
             truckStage.padding(.horizontal, -18).padding(.top, 2)
-            if store.showsTelemetry {
-                SPARCBatteryBar(percent: snapshot.batteryPercent, target: snapshot.targetPercent,
+            if let batteryPercent {
+                SPARCBatteryBar(percent: batteryPercent, target: tesla == nil ? snapshot.targetPercent : tesla?.targetPercent,
                                 showsTargetLabel: true, leadingCaption: rangeCaption)
             }
             statusRow.padding(.top, 16)
+            if tesla != nil {
+                TeslaConditionsRow().padding(.top, 12)
+                TeslaActivationControl().padding(.top, 14)
+            }
             controlRow
             chargeButton.padding(.top, 16)
+            if tesla != nil { TeslaCommandFeedback().padding(.top, 8) }
             if state == .complete { readyCard.padding(.top, 12) }
         }
         .padding(18)
@@ -419,6 +461,7 @@ private struct HomeView: View {
         .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous).stroke(HomeTone.heroLine, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Your \(store.displayVehicleName)")
+        .accessibilityIdentifier("home.vehicleCard")
     }
 
     private var heroGlowColor: Color {
@@ -456,9 +499,10 @@ private struct HomeView: View {
     }
 
     @ViewBuilder private var batteryNumber: some View {
-        if store.showsTelemetry {
+        if let batteryPercent {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text("\(snapshot.batteryPercent)").sparcFont(68, weight: .bold).tracking(-3.4)
+                Text("\(batteryPercent)").sparcFont(68, weight: .bold).tracking(-3.4)
+                    .sparcRollingNumber(batteryPercent)
                 Text("%").sparcFont(28, weight: .bold).tracking(-1.4).foregroundStyle(SPARCTheme.muted)
             }
             .monospacedDigit()
@@ -474,6 +518,13 @@ private struct HomeView: View {
     }
 
     private var targetLine: String {
+        if let tesla {
+            if tesla.isLastReading { return "Last reported battery" }
+            // A Tesla on the routine gets the virtual car's line: the routine's target and deadline.
+            if store.teslaRoutineSnapshot == nil {
+                return tesla.targetPercent.map { "Target \($0)%" } ?? "Charge limit unavailable"
+            }
+        }
         let target = store.displayedTarget
         let ready = store.displayedReadyTime
         guard target != "—" else { return "Waiting for your controller" }
@@ -482,18 +533,21 @@ private struct HomeView: View {
     }
 
     private var stateChip: some View {
+        if tesla?.isAsleep == true { return SPARCChip(title: "Asleep") }
+        if tesla?.atHome == false && state != .charging { return SPARCChip(title: "Away") }
         switch state {
         case .waiting: return SPARCChip(title: "Waiting")
         case .charging: return SPARCChip(title: "Charging", live: true, dot: true)
         case .paused: return SPARCChip(title: "Paused")
         case .complete: return SPARCChip(title: "Ready", live: true)
         case .unplugged: return SPARCChip(title: "Unplugged")
-        case .offline: return SPARCChip(title: "Offline")
+        case .offline:
+            return SPARCChip(title: store.isReconnecting ? "Connecting" : (tesla == nil ? "Offline" : "Awaiting data"))
         }
     }
 
     private var truckStage: some View {
-        ControllerVehicleView(charging: isCharging)
+        ControllerVehicleView(charging: isCharging, glow: false)
             .frame(maxWidth: .infinity)
             .background {
                 if isCharging {
@@ -514,6 +568,10 @@ private struct HomeView: View {
     }
 
     private var rangeCaption: String? {
+        if let tesla {
+            guard let energy = tesla.energyKWh, energy > 0.05 else { return nil }
+            return "+\(SPARCFormat.decimal(energy)) kWh this session"
+        }
         if snapshot.energyKWh > 0.05 { return "+\(SPARCFormat.decimal(snapshot.energyKWh)) kWh this session" }
         if state == .unplugged || state == .offline { return nil }
         return "Plugged in at \(snapshot.batteryPercent)%"
@@ -531,19 +589,22 @@ private struct HomeView: View {
                 .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: state)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(state.displayTitle)
+                Text(tesla?.title ?? store.chargingStatusTitle)
                     .sparcFont(15.5, weight: .semibold).tracking(-0.15)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("home.chargeStatus")
                 Text(statusSubtitle)
                     .sparcFont(13).monospacedDigit().foregroundStyle(SPARCTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("home.chargeStatusDetail")
             }
             Spacer(minLength: 0)
         }
     }
 
     private var statusSymbol: String {
+        if tesla?.needsAttention == true { return "exclamationmark.triangle.fill" }
+        if tesla?.isAsleep == true { return "moon.zzz.fill" }
         switch state {
         case .waiting: return "moon"
         case .charging: return "bolt.fill"
@@ -554,6 +615,7 @@ private struct HomeView: View {
         }
     }
     private var statusIconColor: Color {
+        if tesla?.needsAttention == true { return SPARCTheme.warning }
         switch state {
         case .charging: return SPARCTheme.spark
         case .complete: return SPARCTheme.onSpark
@@ -562,6 +624,7 @@ private struct HomeView: View {
         }
     }
     private var statusTileColor: Color {
+        if tesla?.needsAttention == true { return SPARCTheme.warning.opacity(0.14) }
         switch state {
         case .charging: return SPARCTheme.spark.opacity(0.14)
         case .complete: return SPARCTheme.spark
@@ -569,41 +632,20 @@ private struct HomeView: View {
         }
     }
 
-    private var statusSubtitle: String {
-        switch state {
-        case .charging:
-            return "\(SPARCFormat.decimal(snapshot.powerKW)) kW · \(SPARCFormat.duration(snapshot.remainingMinutes)) to \(snapshot.targetPercent)%"
-        case .paused:
-            return "0 kW · resume whenever you like"
-        case .complete:
-            if let goal = store.effectiveGoal { return "\(snapshot.batteryPercent)% · ready for your \(SPARCFormat.time(goal.departure)) drive" }
-            return "Ready for your next departure"
-        case .unplugged:
-            return "Plug in at home to start charging"
-        case .offline:
-            return store.hasLiveTelemetry ? "Last update · \(SPARCFormat.time(snapshot.updatedAt))" : "Reconnect your controller"
-        case .waiting:
-            if store.effectiveGoal == nil { return "Your routine is paused. Charge now whenever you're ready." }
-            if planStartsLater {
-                var text = "Starts at \(SPARCFormat.time(snapshot.windowStart))"
-                if (store.isDemo && store.isVirtualCarActive) {
-                    let planned = VirtualCarState.exampleRate(at: snapshot.windowStart)
-                    if planned < snapshot.currentRateCents { text += ", in the \(Self.cents(planned))¢ hours" }
-                }
-                return text
-            }
-            return "Your plan starts charging automatically"
-        }
-    }
+    private var statusSubtitle: String { tesla?.detail ?? store.chargingStatusDetail }
 
     @ViewBuilder private var controlRow: some View {
         if state == .charging || state == .paused {
             HStack(spacing: 10) {
                 if state == .charging {
-                    SPARCActionButton(title: "Pause", symbol: "pause.fill", kind: .secondary, height: 50, busy: store.busy, action: pause)
+                    SPARCActionButton(title: store.isPending(.pause, .teslaStop) ? "Pausing…" : "Pause", symbol: "pause.fill", kind: .secondary,
+                                      height: 50, busy: store.isPending(.pause, .teslaStop), action: pause)
+                        .disabled(store.busy)
                         .accessibilityIdentifier("home.pause")
                 } else {
-                    SPARCActionButton(title: store.isDemo ? "Resume" : "Resume plan", symbol: "play.fill", kind: .tinted, height: 50, busy: store.busy, action: resume)
+                    SPARCActionButton(title: store.isPending(.resume, .teslaStart) ? "Resuming…" : store.resumeChargingTitle, symbol: "play.fill", kind: .tinted,
+                                      height: 50, busy: store.isPending(.resume, .teslaStart), action: resume)
+                        .disabled(store.busy)
                         .accessibilityIdentifier("home.resume")
                 }
                 Button(action: onCharge) {
@@ -626,6 +668,40 @@ private struct HomeView: View {
     }
 
     @ViewBuilder private var chargeButton: some View {
+        if tesla != nil {
+            if state == .offline && !(tesla?.isLastReading ?? false) { connectingButton }
+            // Charging shows Pause and paused shows Resume above, so Charge now would repeat them.
+            else if state != .charging && state != .paused { teslaChargeNowButton }
+        } else {
+            virtualChargeButton
+        }
+    }
+
+    private var teslaChargeNowButton: some View {
+        let problem = store.teslaCommandProblem(.start)
+        let starting = store.isPending(.teslaStart)
+        return Button { Task { await store.requestTeslaCommand(.start) } } label: {
+            HStack(spacing: 10) {
+                if starting { ProgressView().tint(SPARCTheme.onSpark) }
+                else { Image(systemName: "bolt.fill").font(.system(size: 18, weight: .semibold)).accessibilityHidden(true) }
+                Text(starting ? "Starting…" : "Charge now").sparcFont(17, weight: .bold).tracking(-0.17)
+            }
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .foregroundStyle(SPARCTheme.onSpark)
+            .background(SPARCTheme.spark, in: Capsule())
+            .overlay(Capsule().strokeBorder(LinearGradient(colors: [.white.opacity(0.45), .clear], startPoint: .top, endPoint: .center), lineWidth: 1))
+            .shadow(color: SPARCTheme.spark.opacity(problem == nil ? 0.30 : 0), radius: 15, y: 10)
+            .opacity(problem == nil || starting ? 1 : 0.6)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .disabled(store.busy)
+        .accessibilityLabel("Charge now")
+        .accessibilityHint(problem?.title ?? "Starts charging your Tesla")
+        .accessibilityIdentifier("home.chargeNow")
+    }
+
+    @ViewBuilder private var virtualChargeButton: some View {
         switch state {
         case .waiting, .paused:
             Button { showChargeSheet = true } label: {
@@ -646,24 +722,45 @@ private struct HomeView: View {
             .accessibilityLabel("Charge now")
             .accessibilityIdentifier("home.chargeNow")
         case .charging:
-            chargeLink(chip: "Live · \(SPARCFormat.decimal(snapshot.powerKW)) kW", live: true, fill: snapshot.batteryPercent)
+            EmptyView()
         case .complete:
-            chargeLink(chip: "Done", live: true, fill: snapshot.batteryPercent)
+            chargeLink(title: "View session", chip: "Done", live: true, fill: snapshot.batteryPercent)
         case .unplugged:
-            chargeLink(chip: "Unplugged", live: false, fill: nil)
+            chargeLink(title: "Connect vehicle", chip: "Unplugged", live: false, fill: nil)
         case .offline:
-            chargeLink(chip: "Offline", live: false, fill: nil)
+            connectingButton
         }
     }
 
+    /// No Pi answer yet: the app is already retrying, so this only shows progress. After the grace period it offers
+    /// one retry tap; nothing here ever asks the owner to pair or reconnect.
+    private var connectingButton: some View {
+        Button { Task { await store.refreshFromUser() } } label: {
+            HStack(spacing: 10) {
+                if store.isReconnecting || store.userRefreshInProgress { ProgressView().tint(.white) }
+                else { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .semibold)).accessibilityHidden(true) }
+                Text(store.isReconnecting || store.userRefreshInProgress ? "Connecting to SPARC…" : "Try again")
+                    .sparcFont(17, weight: .bold).tracking(-0.17)
+            }
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .foregroundStyle(.white)
+            .background(HomeTone.ctaFill, in: Capsule())
+            .overlay(Capsule().stroke(SPARCTheme.controlLine))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .disabled(store.isReconnecting || store.userRefreshInProgress)
+        .accessibilityIdentifier("home.connecting")
+    }
+
     /// While a charge is live or finished, the big button leads to the Charge tab and shows how far along the battery is.
-    private func chargeLink(chip: String, live: Bool, fill: Int?) -> some View {
-        Button(action: onCharge) {
+    private func chargeLink(title: String, chip: String, live: Bool, fill: Int?) -> some View {
+        Button(action: state == .offline ? onConnection : onCharge) {
             HStack(spacing: 10) {
                 Image(systemName: "bolt.fill").font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(live ? SPARCTheme.spark : SPARCTheme.muted)
                     .accessibilityHidden(true)
-                Text("Charge now").sparcFont(17, weight: .bold).tracking(-0.17)
+                Text(title).sparcFont(17, weight: .bold).tracking(-0.17)
                 Text(chip).sparcFont(12, weight: .bold).monospacedDigit()
                     .foregroundStyle(live ? SPARCTheme.spark : Color(white: 0.82))
                     .padding(.horizontal, 9).padding(.vertical, 4)
@@ -687,10 +784,10 @@ private struct HomeView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(SPARCPressStyle())
-        .accessibilityLabel("Charge now")
+        .accessibilityLabel(title)
         .accessibilityValue(chip)
-        .accessibilityHint("Opens the Charge tab")
-        .accessibilityIdentifier("home.chargeNow")
+        .accessibilityHint(state == .offline ? "Opens controller connection" : "Opens the Charge tab")
+        .accessibilityIdentifier("home.chargeDetails")
     }
 
     private var readyCard: some View {
@@ -713,8 +810,10 @@ private struct HomeView: View {
     }
 
     private var readyDetail: String {
-        if snapshot.energyKWh > 0.05 { return "\(snapshot.batteryPercent)% · \(SPARCFormat.decimal(snapshot.energyKWh)) kWh added" }
-        return "\(snapshot.batteryPercent)%"
+        let energy = tesla == nil ? snapshot.energyKWh : tesla?.energyKWh
+        let battery = tesla == nil ? "\(snapshot.batteryPercent)%" : batteryPercent.map { "\($0)%" } ?? "Charge complete"
+        if let energy, energy > 0.05 { return "\(battery) · \(SPARCFormat.decimal(energy)) kWh added" }
+        return battery
     }
 
     // MARK: Streak
@@ -988,7 +1087,13 @@ private struct HomeView: View {
     }
 
     @ViewBuilder private var planBody: some View {
-        if !store.isDemo, let campaign = store.campaign {
+        if tesla != nil, store.teslaChargesManually {
+            Text(state == .charging ? "Charging now" : "You choose when").sparcFont(22, weight: .bold).tracking(-0.44)
+                .accessibilityIdentifier("home.teslaPlan")
+            Text("SPARC doesn't schedule your Tesla yet. Start and stop it here; set its charge limit on the Charge tab.")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 6)
+        } else if let campaign = store.activeCampaign {
             if let window = store.campaignWindow {
                 Button(action: onSchedule) {
                     HStack {
@@ -998,7 +1103,7 @@ private struct HomeView: View {
                         Image(systemName: "chevron.right").foregroundStyle(SPARCTheme.muted)
                     }.frame(minHeight: 44)
                 }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("home.campaignSchedule")
-                Text("\(campaign.initialBatteryPercent)% → \(store.effectiveGoal?.targetPercent ?? campaign.targetBatteryPercent)% · \(campaign.nights) nights")
+                Text("\(tesla == nil ? "\(campaign.initialBatteryPercent)% → " : "")\(store.effectiveGoal?.targetPercent ?? campaign.targetBatteryPercent)% · \(campaign.nights) nights")
                     .sparcFont(13).foregroundStyle(SPARCTheme.muted)
                 if store.campaignIsStale {
                     Text("Saved schedule · reconnect to confirm")
@@ -1139,12 +1244,15 @@ private struct HomeView: View {
         showChargeSheet = false
         Task {
             await store.chargeNow()
-            if store.errorMessage == nil { toast("Charging started") }
+            if store.errorMessage == nil { toast(store.chargingStatusTitle) }
         }
     }
 
+    /// For a Tesla these go straight to that car (even before it takes over charging, so the owner hears why
+    /// it can't yet); they never touch the virtual car.
     private func pause() {
         Task {
+            if tesla != nil { await store.requestTeslaCommand(.stop); return }
             await store.pauseCharging()
             if store.errorMessage == nil { toast("Paused · 0 kW") }
         }
@@ -1152,6 +1260,7 @@ private struct HomeView: View {
 
     private func resume() {
         Task {
+            if tesla != nil { await store.requestTeslaCommand(.start); return }
             await store.resumeCharging()
             if store.errorMessage == nil { toast(store.snapshot.state == .charging ? "Charging resumed" : "Smart plan resumed") }
         }

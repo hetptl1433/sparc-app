@@ -180,6 +180,12 @@ enum SPARCFormat {
     static func window(_ start: Date, _ end: Date) -> String { "\(time(start)) – \(time(end))" }
     static func money(_ amount: Double) -> String { amount.formatted(.currency(code: "USD")) }
     static func decimal(_ value: Double, digits: Int = 1) -> String { value.formatted(.number.precision(.fractionLength(digits))) }
+    /// How far the car is from home, in miles like the rest of a US car's screens ("2.1 miles").
+    static func distance(meters: Int) -> String {
+        let miles = Double(max(0, meters)) / 1609.344
+        if miles < 10 { return "\(decimal(max(0.1, miles))) miles" }
+        return "\(Int(miles.rounded())) miles"
+    }
     static func cents(_ value: Double) -> String {
         guard value.isFinite else { return "—" }
         if abs(value - value.rounded()) < 0.05, let whole = Int(exactly: value.rounded()) { return "\(whole)" }
@@ -295,9 +301,24 @@ enum SPARCMotion {
     /// Values that change while charging glide instead of jumping.
     static let glide = Animation.easeInOut(duration: 1.2)
     static func calm(_ animation: Animation, _ reduceMotion: Bool) -> Animation? { reduceMotion ? nil : animation }
+    /// Digits roll to their new value, the way the system clock and timers do.
+    static let count = Animation.snappy(duration: 0.4)
+}
+
+/// A reading that rolls its digits to a new value instead of jumping. With Reduce Motion it just changes.
+private struct SPARCRollingNumber<Value: Equatable>: ViewModifier {
+    let value: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func body(content: Content) -> some View {
+        content
+            .contentTransition(reduceMotion ? .identity : .numericText())
+            .animation(SPARCMotion.calm(SPARCMotion.count, reduceMotion), value: value)
+    }
 }
 
 extension View {
+    func sparcRollingNumber<Value: Equatable>(_ value: Value) -> some View { modifier(SPARCRollingNumber(value: value)) }
+
     /// The facelift card: near-black fill, hairline border, continuous corners. `tinted` marks savings and good news.
     func sparcSurface(radius: CGFloat = 24, tinted: Bool = false) -> some View {
         background(tinted ? SPARCTheme.spark.opacity(0.07) : SPARCTheme.card,
@@ -406,6 +427,7 @@ struct SPARCStatTile: View {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value).sparcFont(20, weight: .bold).tracking(-0.4).monospacedDigit()
                     .foregroundStyle(tinted ? SPARCTheme.spark : .white)
+                    .sparcRollingNumber(value)
                 if let unit { Text(unit).sparcFont(12).foregroundStyle(SPARCTheme.muted) }
             }
             .lineLimit(1).minimumScaleFactor(0.7)
@@ -481,7 +503,7 @@ struct SPARCSegmented<Value: Hashable>: View {
 /// Battery bar with a white target notch. The fill glides when a new reading arrives.
 struct SPARCBatteryBar: View {
     let percent: Int
-    let target: Int
+    let target: Int?
     var height: CGFloat = 12
     var showsTargetLabel = false
     var leadingCaption: String? = nil
@@ -497,19 +519,21 @@ struct SPARCBatteryBar: View {
                         .frame(width: max(height, width * CGFloat(min(100, max(0, percent))) / 100))
                         .shadow(color: SPARCTheme.spark.opacity(0.4), radius: 8)
                         .opacity(percent > 0 ? 1 : 0)
-                    RoundedRectangle(cornerRadius: 1).fill(.white)
-                        .frame(width: 2, height: height + 8)
-                        .offset(x: width * CGFloat(target) / 100 - 1)
+                    if let target {
+                        RoundedRectangle(cornerRadius: 1).fill(.white)
+                            .frame(width: 2, height: height + 8)
+                            .offset(x: width * CGFloat(target) / 100 - 1)
+                    }
                 }
                 .frame(height: height)
                 .animation(SPARCMotion.calm(SPARCMotion.glide, reduceMotion), value: percent)
             }
             .frame(height: height + 8)
-            if showsTargetLabel || leadingCaption != nil {
+            if (showsTargetLabel && target != nil) || leadingCaption != nil {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
                         if let leadingCaption { Text(leadingCaption).sparcFont(11.5).foregroundStyle(SPARCTheme.tertiary) }
-                        if showsTargetLabel {
+                        if showsTargetLabel, let target {
                             Text("\(target)%").sparcFont(11.5).foregroundStyle(Color(white: 0.79))
                                 .fixedSize()
                                 .position(x: proxy.size.width * CGFloat(target) / 100, y: 8)
@@ -521,7 +545,7 @@ struct SPARCBatteryBar: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Battery")
-        .accessibilityValue("\(percent) percent, target \(target) percent")
+        .accessibilityValue(target.map { "\(percent) percent, target \($0) percent" } ?? "\(percent) percent")
     }
 }
 
@@ -558,30 +582,63 @@ extension EnvironmentValues {
 
 private struct SPARCToastHost: ViewModifier {
     @State private var message: String?
+    @State private var messageIsError = false
     @State private var generation = 0
+    @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var processing: Bool { store.busy || store.userRefreshInProgress || store.isReconnecting }
+
+    private func traceFeedback(_ event: String) {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--uitesting") {
+            print("SPARC feedback-trace event=\(event) sequence=\(store.completedUserRefreshSequence) processing=\(processing) generation=\(generation)")
+        }
+        #endif
+    }
+
+    private func present(_ text: String, isError: Bool = false) {
+        traceFeedback("present-" + text)
+        messageIsError = isError
+        generation += 1
+        let shown = generation
+        withAnimation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion)) { message = text }
+        UIAccessibility.post(notification: .announcement, argument: text)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.6))
+            guard generation == shown else { return }
+            traceFeedback("expire")
+            withAnimation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion)) { message = nil }
+        }
+    }
 
     func body(content: Content) -> some View {
         content
-            .environment(\.sparcToast, SPARCToastAction { text in
-                generation += 1
-                let shown = generation
-                withAnimation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion)) { message = text }
-                UIAccessibility.post(notification: .announcement, argument: text)
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(2.6))
-                    guard generation == shown else { return }
-                    withAnimation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion)) { message = nil }
-                }
-            })
+            .environment(\.sparcToast, SPARCToastAction { present($0) })
+            .onChange(of: store.completedUserRefreshSequence) { _, _ in traceFeedback("sequence-change"); present("Updated") }
+            .onChange(of: store.userRefreshMessage) { _, error in
+                if let error { present(error, isError: true) }
+            }
+            .onChange(of: store.busy) { wasBusy, isBusy in
+                // Preserve action-specific confirmation when the page already supplied one.
+                if wasBusy, !isBusy, store.errorMessage == nil, message == nil { present("Done") }
+            }
+            .onAppear { traceFeedback("host-appear") }
+            .onDisappear { traceFeedback("host-disappear") }
             .overlay(alignment: .top) {
-                if let message {
+                if processing || message != nil {
                     HStack(spacing: 10) {
-                        Image(systemName: "checkmark").font(.system(size: 12, weight: .heavy))
-                            .foregroundStyle(SPARCTheme.onSpark)
-                            .frame(width: 24, height: 24).background(SPARCTheme.spark, in: Circle())
-                            .accessibilityHidden(true)
-                        Text(message).sparcFont(14, weight: .semibold).foregroundStyle(.white)
+                        if processing {
+                            ProgressView().tint(SPARCTheme.spark).frame(width: 24, height: 24)
+                                .accessibilityHidden(true)
+                        } else {
+                            Image(systemName: messageIsError ? "exclamationmark" : "checkmark").font(.system(size: 12, weight: .heavy))
+                                .foregroundStyle(SPARCTheme.onSpark)
+                                .frame(width: 24, height: 24).background(messageIsError ? SPARCTheme.warning : SPARCTheme.spark, in: Circle())
+                                .accessibilityHidden(true)
+                        }
+                        Text(processing ? (store.isReconnecting ? "Connecting…" : (store.busy ? "Processing request…" : "Refreshing…")) : (message ?? ""))
+                            .sparcFont(14, weight: .semibold).foregroundStyle(.white)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
@@ -592,7 +649,8 @@ private struct SPARCToastHost: ViewModifier {
                     .shadow(color: .black.opacity(0.6), radius: 20, y: 10)
                     .padding(.horizontal, 20).padding(.top, 6)
                     .transition(.opacity.combined(with: .offset(y: -8)))
-                    .accessibilityHidden(true)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(processing ? "request.processing" : "request.complete")
                     .allowsHitTesting(false)
                 }
             }
@@ -601,6 +659,19 @@ private struct SPARCToastHost: ViewModifier {
 
 extension SPARCFormat {
     /// "Just now" under a minute, then minutes, then hours. Never ticks by the second.
+    /// "6 days behind", "3 hours ahead", "12 minutes behind".
+    static func clockOffset(_ offset: TimeInterval) -> String {
+        let minutes = Int((abs(offset) / 60).rounded())
+        let direction = offset < 0 ? "behind" : "ahead"
+        let amount: String
+        if minutes >= 2 * 1440 { amount = "\(minutes / 1440) days" }
+        else if minutes >= 1440 { amount = "1 day" }
+        else if minutes >= 120 { amount = "\(minutes / 60) hours" }
+        else if minutes >= 60 { amount = "1 hour" }
+        else { amount = "\(minutes) minutes" }
+        return "\(amount) \(direction)"
+    }
+
     static func ago(_ date: Date, now: Date = .now) -> String {
         let seconds = max(0, now.timeIntervalSince(date))
         guard seconds.isFinite else { return "Earlier" }
@@ -647,11 +718,36 @@ extension AppStore {
         return isDemo || isVirtualCarActive ? "Cybertruck" : snapshot.vehicleName
     }
     var usesCybertruckArtwork: Bool {
-        if profileConnectionMode == .tesla { return false }
+        // A Tesla whose model can't be told stays on the approved truck art rather than a bare icon.
+        if profileConnectionMode == .tesla { return true }
         if let connections, connections.activeMode == .virtual || isVirtualCarActive {
             return connections.virtual.model == .cybertruck
         }
         return isDemo || snapshot.vehicleName.localizedCaseInsensitiveContains("cybertruck")
+    }
+
+    /// The Tesla Home shows, as listed by the Pi.
+    var profileTeslaVehicle: ControllerConnections.Tesla.Vehicle? {
+        guard let id = profileTeslaID else { return nil }
+        return connections?.tesla.vehicles?.first { $0.id == id }
+    }
+
+    var profileTeslaModel: TeslaRender.Model? {
+        profileTeslaVehicle.flatMap { TeslaRender.model(carType: $0.look?.carType, vin: $0.vin) }
+    }
+
+    /// Tesla's picture of the car on screen: the connected Tesla in its own paint and wheels, or the demo car's
+    /// model. Empty for a Cybertruck (SPARC's own art) and for anything the picture service can't draw.
+    var carRenderURLs: [URL] {
+        if profileConnectionMode == .tesla { return profileTeslaVehicle.map(TeslaRender.urls(for:)) ?? [] }
+        if let connections, connections.activeMode == .virtual || isVirtualCarActive {
+            switch connections.virtual.model {
+            case .modelX: return TeslaRender.urls(model: .modelX, look: .init(exteriorColor: "PearlWhite"))
+            case .model3: return TeslaRender.urls(model: .model3, look: .init(exteriorColor: "PearlWhite"))
+            case .cybertruck: return []
+            }
+        }
+        return []
     }
 
     private var chargedNights: Set<Date> {

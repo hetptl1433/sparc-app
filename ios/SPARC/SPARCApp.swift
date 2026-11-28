@@ -1,4 +1,5 @@
 import SwiftUI
+import AppIntents
 
 @main
 struct SPARCApp: App {
@@ -8,15 +9,19 @@ struct SPARCApp: App {
     init() {
         let provisioning = ProvisioningManager()
         _provisioning = StateObject(wrappedValue: provisioning)
+        // Stay connected to a paired Bluetooth box from launch, like headphones (UI tests use fixtures instead).
+        if !ProcessInfo.processInfo.arguments.contains("--uitesting") { provisioning.holdSavedLinkAtLaunch() }
+        OnboardingState.migrate(hasController: provisioning.savedController != nil)
+        var store: AppStore?
         #if DEBUG
-        if let store = Self.historyInterfaceTestStore() {
-            _store = StateObject(wrappedValue: store)
-            return
-        }
+        store = Self.historyInterfaceTestStore()
         #endif
-        _store = StateObject(wrappedValue: AppStore(client: ControllerClientRouter(bluetooth: provisioning),
-                                                   controllerID: { provisioning.savedController?.deviceID },
-                                                   controllerNameProvider: { provisioning.savedController?.displayName }))
+        let shared = store ?? AppStore(client: ControllerClientRouter(bluetooth: provisioning),
+                                       controllerID: { provisioning.savedController?.deviceID },
+                                       controllerNameProvider: { provisioning.savedController?.displayName })
+        _store = StateObject(wrappedValue: shared)
+        // Siri and Shortcuts act through this same store, so a spoken request and a tap never race each other.
+        AppDependencyManager.shared.add(dependency: shared)
     }
 
     #if DEBUG
@@ -29,7 +34,14 @@ struct SPARCApp: App {
         let suite = "sparc.history-interface-test"
         UserDefaults.standard.removePersistentDomain(forName: suite)
         guard let defaults = UserDefaults(suiteName: suite) else { return nil }
-        return AppStore(defaults: defaults, client: HistoryInterfaceFixture(), now: { HistoryInterfaceFixture.now },
+        let delay: Duration = arguments.contains("--slow-controller-requests") ? .seconds(3) : .zero
+        let tesla = arguments.firstIndex(of: "--tesla-car").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        let teslaState = arguments.firstIndex(of: "--tesla-state").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        let fixture = HistoryInterfaceFixture(requestDelay: delay, teslaCar: tesla, unpricedEnergy: arguments.contains("--unpriced-energy"),
+                                              teslaState: teslaState, teslaExtras: !arguments.contains("--tesla-charging-only"),
+                                              teslaRoutine: arguments.contains("--tesla-routine"),
+                                              profileName: arguments.firstIndex(of: "--profile-name").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil })
+        return AppStore(defaults: defaults, client: fixture, now: { HistoryInterfaceFixture.now },
                         arguments: [], controllerID: { "interface-test" }, controllerNameProvider: { nil })
     }
     #endif
@@ -44,10 +56,13 @@ struct SPARCApp: App {
                 .onOpenURL { url in Task { await store.handleTeslaCallback(url) } }
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
+                    // Opening the app reads everything; after that the loop stays light.
+                    await store.refresh()
                     while !Task.isCancelled {
-                        await store.refresh()
+                        await store.autopilot()
                         do { try await Task.sleep(for: .seconds(4)) }
                         catch { return }
+                        await store.poll()
                     }
                 }
         }

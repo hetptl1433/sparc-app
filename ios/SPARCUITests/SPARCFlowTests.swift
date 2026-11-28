@@ -129,23 +129,26 @@ final class SPARCFlowTests: XCTestCase {
                        "Expected the control to be selected: \(element)", file: file, line: line)
     }
 
-    /// Nothing on screen may mention the demo data or the virtual car; it is plain Home for everyone.
+    /// Home stays free of demo wording; only the actual car selector identifies the virtual provider.
     private func assertNoDemoWording(file: StaticString = #filePath, line: UInt = #line) {
-        let wording = NSPredicate(format: "label CONTAINS[c] 'demo' OR label CONTAINS[c] 'virtual'")
-        let matches = app.descendants(matching: .any).matching(wording)
-        XCTAssertEqual(matches.count, 0,
-                       "No visible text may mention demo or virtual: \(matches.allElementsBoundByIndex.map(\.label))",
+        let demo = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] 'demo'"))
+        XCTAssertEqual(demo.count, 0, "No visible text may mention demo: \(demo.allElementsBoundByIndex.map(\.label))",
+                       file: file, line: line)
+        let selector = app.buttons["profile.currentCar"]
+        let selectorLabel = selector.exists ? selector.label : ""
+        let providerLabel = selectorLabel.hasPrefix("Car profile: ") ? String(selectorLabel.dropFirst("Car profile: ".count)) : ""
+        let allowedLabels = Set([selectorLabel, providerLabel])
+        let virtual = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] 'virtual'"))
+        let unexpected = virtual.allElementsBoundByIndex.filter { element in
+            !(selector.exists && !element.frame.isEmpty && selector.frame.contains(element.frame)
+                && allowedLabels.contains(element.label))
+        }
+        XCTAssertTrue(unexpected.isEmpty,
+                       "Only the car selector may name the virtual provider: \(unexpected.map(\.label))",
                        file: file, line: line)
     }
 
     /// A button of the confirmation dialog. The page's own End button has the same label, so page controls are skipped.
-    private func dialogButton(_ title: String, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
-        let predicate = NSPredicate(format: "label == %@ AND NOT (identifier BEGINSWITH %@)", title, "charge.")
-        let button = app.buttons.matching(predicate).firstMatch
-        XCTAssertTrue(button.waitForExistence(timeout: 3), "Expected the dialog button: \(title)", file: file, line: line)
-        return button
-    }
-
     private func tapTab(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
         let button = app.buttons["tab.\(name)"]
         let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND hittable == true"), object: button)
@@ -199,7 +202,11 @@ final class SPARCFlowTests: XCTestCase {
 
     func testFreshLaunchKeepsDailyTabsAndSettingsHistoryReachable() {
         launch()
-        XCTAssertTrue(app.staticTexts["Waiting for a better charging time"].exists)
+        let selector = app.buttons["profile.currentCar"]
+        XCTAssertTrue(selector.exists)
+        XCTAssertTrue(selector.isHittable, "The car selector must remain visible")
+        XCTAssertTrue(selector.label.hasPrefix("Car profile: Virtual"), "The selector must identify the simulated provider")
+        XCTAssertTrue(app.staticTexts["Waiting for a better time"].exists)
         assertNoDemoWording()
         for tab in ["charge", "plan", "insights", "home"] {
             tapTab(tab)
@@ -222,12 +229,39 @@ final class SPARCFlowTests: XCTestCase {
         screenshot("settings-charging-history-session")
     }
 
-    func testHomeChargeNowLabelAndHeadlightMatchEveryState() {
+    func testHomeActionsAndHeadlightsFollowActualChargeState() {
         for state in ["waiting", "charging", "paused", "complete", "unplugged", "offline"] {
             launch(state: state)
-            let button = app.buttons["home.chargeNow"]
-            reveal(button)
-            XCTAssertEqual(button.label, "Charge now", "Home CTA changed for \(state)")
+            switch state {
+            case "waiting", "paused":
+                let button = app.buttons["home.chargeNow"]
+                reveal(button)
+                XCTAssertEqual(button.label, "Charge now")
+                XCTAssertFalse(app.buttons["home.pause"].exists)
+                if state == "paused" { XCTAssertTrue(app.buttons["home.resume"].exists) }
+            case "charging":
+                reveal(app.buttons["home.manage"])
+                XCTAssertTrue(app.buttons["home.pause"].exists)
+                XCTAssertEqual(app.buttons.matching(identifier: "home.manage").count, 1)
+                XCTAssertFalse(app.buttons["home.chargeNow"].exists)
+                XCTAssertFalse(app.buttons["home.chargeDetails"].exists)
+                waitForLabel(app.staticTexts["home.chargeStatus"], "Charging now")
+            case "offline":
+                // SPARC reconnects by itself; the only button is a plain retry.
+                let button = app.buttons["home.connecting"]
+                reveal(button)
+                XCTAssertEqual(button.label, "Try again")
+                XCTAssertFalse(app.buttons["home.chargeDetails"].exists)
+                XCTAssertFalse(app.buttons["home.chargeNow"].exists)
+                XCTAssertFalse(app.buttons["home.pause"].exists)
+            default:
+                let button = app.buttons["home.chargeDetails"]
+                reveal(button)
+                let labels = ["complete": "View session", "unplugged": "Connect vehicle"]
+                XCTAssertEqual(button.label, labels[state])
+                XCTAssertFalse(app.buttons["home.chargeNow"].exists)
+                XCTAssertFalse(app.buttons["home.pause"].exists)
+            }
             assertNoDemoWording()
             let car = app.descendants(matching: .any)["cybertruck.model"].firstMatch
             reveal(car)
@@ -239,6 +273,22 @@ final class SPARCFlowTests: XCTestCase {
             screenshot("home-\(state)")
             app.terminate()
         }
+    }
+
+    func testWaitingStatusAndChargeNowAgreeAcrossHomeAndChargeTabs() {
+        launch(state: "waiting")
+        let homeStatus = app.staticTexts["home.chargeStatus"]
+        reveal(homeStatus)
+        XCTAssertEqual(homeStatus.label, "Waiting for a better time")
+        XCTAssertTrue(app.staticTexts["home.chargeStatusDetail"].exists)
+        tapTab("charge")
+        let chargeStatus = app.staticTexts["charge.status"]
+        reveal(chargeStatus)
+        XCTAssertEqual(chargeStatus.label, "Waiting for a better time")
+        XCTAssertTrue(app.staticTexts["charge.statusDetail"].exists)
+        reveal(app.buttons["charge.start"])
+        XCTAssertFalse(app.buttons["charge.pause"].exists)
+        XCTAssertFalse(app.buttons["charge.end"].exists)
     }
 
     func testHomeShortcutsOpenConnectionInsightsAndPlan() {
@@ -399,7 +449,7 @@ final class SPARCFlowTests: XCTestCase {
         screenshot("home-charge-now-sheet")
         confirm.tap()
         waitForDismissal(confirm)
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging with good energy")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging now")
         tapTab("charge")
         waitForPage("Your charge.")
         let pause = app.buttons["charge.pause"]
@@ -421,7 +471,7 @@ final class SPARCFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["home.chargeNow.confirm"].exists)
         wait.tap()
         waitForDismissal(wait)
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Waiting for a better charging time")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Waiting for a better time")
     }
 
     func testHomeControlsPauseResumeAndOpenTheChargeTab() {
@@ -431,12 +481,12 @@ final class SPARCFlowTests: XCTestCase {
         pause.tap()
         let resume = app.buttons["home.resume"]
         XCTAssertTrue(resume.waitForExistence(timeout: 5), "Pausing swaps Pause for Resume in place")
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging paused")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Paused")
         screenshot("home-paused")
         reveal(resume)
         resume.tap()
         XCTAssertTrue(pause.waitForExistence(timeout: 5), "Resuming swaps Resume back for Pause")
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging with good energy")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging now")
         let manage = app.buttons["home.manage"]
         reveal(manage)
         manage.tap()
@@ -444,7 +494,7 @@ final class SPARCFlowTests: XCTestCase {
         waitForPage("Your charge.")
     }
 
-    func testChargeTabStartsImmediatelyAndEndAsksFirst() {
+    func testChargeTabStartsAndEndsWithoutAskingTwice() {
         launch()
         tapTab("charge")
         waitForPage("Your charge.")
@@ -456,29 +506,13 @@ final class SPARCFlowTests: XCTestCase {
         XCTAssertTrue(pause.waitForExistence(timeout: 5), "Charge now on the Charge tab must start charging at once")
         screenshot("charge-started")
 
-        // Keep charging closes the dialog and leaves the charge running. From iOS 26 the dialog is a
-        // popover that hides its cancel button ("Keep charging"); tapping outside it is that choice.
+        // End session ends it at once: no second question, and the page offers to start again.
         let end = app.buttons["charge.end"]
         reveal(end)
         end.tap()
-        let question = app.staticTexts["End this charging session?"]
-        XCTAssertTrue(question.waitForExistence(timeout: 3), "End session must ask before ending")
-        let keep = app.buttons.matching(NSPredicate(format: "label == %@", "Keep charging")).firstMatch
-        if keep.exists {
-            keep.tap()
-        } else {
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
-        }
-        waitForDismissal(question)
-        XCTAssertTrue(app.buttons["charge.pause"].exists)
-
-        // End session ends it, and the page offers to start again.
-        reveal(end)
-        end.tap()
-        let confirmEnd = dialogButton("End session")
-        confirmEnd.tap()
-        waitForDismissal(confirmEnd)
         XCTAssertTrue(app.buttons["charge.start"].waitForExistence(timeout: 5), "Ending the session returns to Charge now")
+        XCTAssertFalse(app.staticTexts["End this charging session?"].exists, "End session must not ask again")
+        XCTAssertFalse(app.buttons["charge.end"].exists)
     }
 
     func testControllerSetupIsReachableWithoutPretendingToPair() {
@@ -528,6 +562,25 @@ final class SPARCFlowTests: XCTestCase {
             XCTAssertFalse(app.descendants(matching: .any)[identifier].firstMatch.exists, "\(identifier) must not be in Settings")
         }
         screenshot("settings-default")
+    }
+
+    func testFirstLaunchWalksThroughSetupAndExplainsWhenNoBoxIsFound() {
+        app.launchArguments = ["--uitesting", "--onboarding", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL"]
+        app.launch()
+        let start = app.buttons["onboarding.start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["home.settings"].exists, "Setup comes before Home on first launch")
+        screenshot("onboarding-welcome")
+        start.tap()
+        let plugged = app.buttons["onboarding.pluggedIn"]
+        XCTAssertTrue(plugged.waitForExistence(timeout: 5))
+        plugged.tap()
+        // The simulator has no Bluetooth: the search ends with plain help and a way forward, never an endless spinner.
+        let again = app.buttons["onboarding.search"]
+        XCTAssertTrue(again.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["We couldn't find it"].exists)
+        XCTAssertTrue(app.buttons["Other ways to connect"].exists)
+        screenshot("onboarding-not-found")
     }
 
     func testDeveloperSettingsOpenTheVirtualCarFromSettings() {

@@ -102,7 +102,7 @@ def render() -> tuple[str, str]:
     ])
     for index, target in enumerate(source_sets):
         settings: dict[str, object] = {
-            "CODE_SIGN_STYLE": "Automatic", "CURRENT_PROJECT_VERSION": "13",
+            "CODE_SIGN_STYLE": "Automatic", "CURRENT_PROJECT_VERSION": "17",
             "MARKETING_VERSION": "0.2.0", "PRODUCT_NAME": "$(TARGET_NAME)",
             "PRODUCT_BUNDLE_IDENTIFIER": "com.hetpatel.sparc" + ("" if target == "SPARC" else "." + target),
             "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator", "TARGETED_DEVICE_FAMILY": "1",

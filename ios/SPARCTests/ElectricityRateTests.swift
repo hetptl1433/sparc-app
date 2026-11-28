@@ -45,7 +45,8 @@ final class ElectricityRateTests: XCTestCase {
         let page = ControllerRatePage(schemaVersion:1,source:"ComEd",timezone:"America/Chicago",day:"2026-11-12",generatedAt:start,currentSupplyCents:nil,observedAt:nil,hours:hours)
         let controller = PairedController(deviceID:UUID().uuidString,deviceName:"Test Pi",host:"sparc.local",setupKey:String(repeating:"0",count:64),bluetoothPeripheralID:UUID().uuidString)
         let bluetooth = RateBluetooth(page:page)
-        let router = ControllerClientRouter(vault:RateCredentials(controller:controller),bluetooth:bluetooth)
+        // Off any home network, so the request goes over Bluetooth without trying Wi-Fi.
+        let router = ControllerClientRouter(vault:RateCredentials(controller:controller),bluetooth:bluetooth,network:NoHomeNetwork())
         let result = try await router.fetchRates(day:"2026-11-12")
         try result.validate(requestedDay:"2026-11-12")
         let requests = await bluetooth.requests
@@ -83,4 +84,8 @@ private actor RateBluetooth: BluetoothControllerTransport {
     func exchangeBLE(controller: PairedController,operation:String,body:[String:WireValue]) async throws -> [String:WireValue] {
         requests.append((operation,body)); return try WireValue.dictionary(page)
     }
+}
+
+private struct NoHomeNetwork: LocalNetworkPath {
+    func current() async -> LocalNetworkState { LocalNetworkState(onLocalNetwork: false, generation: 0) }
 }

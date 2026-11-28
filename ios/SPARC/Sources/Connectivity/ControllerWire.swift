@@ -2,7 +2,9 @@ import Foundation
 import CryptoKit
 
 enum ControllerConnectionError: LocalizedError {
-    case invalidKey, invalidMessage, invalidAddress, notPaired, timeout, cancelled
+    case invalidKey, invalidMessage, invalidAddress, notPaired, timeout, disconnected, cancelled
+    /// The paired Pi did not answer on the phone's current Wi-Fi. Nothing was sent to it.
+    case notOnThisNetwork
     case unavailable(String)
     var errorDescription: String? {
         switch self {
@@ -11,7 +13,9 @@ enum ControllerConnectionError: LocalizedError {
         case .invalidAddress: return "Enter the controller’s .local name or a private home-network IP address."
         case .notPaired: return "Pair your home controller in Settings first."
         case .timeout: return "The controller did not respond. Keep it nearby and try again."
+        case .disconnected: return "Bluetooth disconnected. Bring your controller nearby and reconnect."
         case .cancelled: return "Connection cancelled."
+        case .notOnThisNetwork: return "Your SPARC box isn't on this Wi-Fi. Bring your phone near it to connect over Bluetooth."
         case .unavailable(let message): return message
         }
     }
@@ -182,6 +186,11 @@ struct ControllerNotificationStream {
             // Envelopes are JSON text; requiring its opening brace also avoids
             // treating a partially observed binary header as a new frame.
             if buffer.count > offset + 4, buffer[offset + 4] != 0x7b { offset += 1; continue }
+            // Envelope text never holds a zero byte, and every header starts with two. A zero inside this
+            // frame means it was cut short (Bluetooth trims a reply sized for another phone's larger packets),
+            // so start again at the header that follows instead of swallowing this phone's own reply.
+            let end = min(buffer.count, offset + 4 + length)
+            if offset + 5 < end, let cut = buffer[(offset + 5)..<end].firstIndex(of: 0) { offset = cut; continue }
             guard buffer.count - offset >= length + 4 else { break }
             frames.append(Data(buffer[(offset + 4)..<(offset + length + 4)]))
             offset += length + 4
