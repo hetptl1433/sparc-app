@@ -5,6 +5,8 @@ import UIKit
 enum OnboardingState {
     static let doneKey = "sparc.onboarding.done.v1"
     static let startedKey = "sparc.onboarding.started.v1"
+    /// Set once this iPhone has been asked the owner's name and home, by first-time setup or by the catch-up.
+    static let aboutYouKey = "sparc.onboarding.aboutYou.v1"
 
     /// An iPhone that was paired before setup existed has nothing left to set up.
     static func migrate(hasController: Bool, defaults: UserDefaults = .standard) {
@@ -25,18 +27,31 @@ enum OnboardingState {
         #endif
         return !done && !demo
     }
+
+    /// An iPhone set up before setup asked for a name and home gets just those two questions, once.
+    static func showsCatchUp(done: Bool, aboutYou: Bool, demo: Bool, paired: Bool,
+                             arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        #if DEBUG
+        if arguments.contains("--uitesting") { return arguments.contains("--catch-up") }
+        #endif
+        return done && !aboutYou && !demo && paired
+    }
 }
 
 /// First launch: one step per screen, one obvious button, and everything technical done by itself.
-/// Welcome → plug in → find and pair the SPARC box → its Wi-Fi (only if it has none) → the car → done.
+/// Welcome → your name → plug in → find and pair the SPARC box → its Wi-Fi (only if it has none) → the car → home
+/// (a Tesla only) → your routine → done. Whatever the Tesla already knows (its name, battery, charge limit and
+/// departure time) is filled in rather than asked.
 struct OnboardingView: View {
-    enum Step: Int, CaseIterable { case welcome, plugIn, find, wifi, car, done }
+    enum Step: Int, CaseIterable { case welcome, name, plugIn, find, wifi, car, home, routine, done }
 
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Already set up before this version: ask only your name and home, then finish.
+    var catchUp = false
     var onFinish: () -> Void
 
     @State private var step: Step = .welcome
@@ -49,9 +64,27 @@ struct OnboardingView: View {
     @State private var carLoaded = false
     @State private var choseTesla = false
     @State private var showAdvanced = false
+    // Your routine: when you plug in (the Pi learns from there), when you leave, which days, how full.
+    @State private var plugInMinutes = 18 * 60 + 30
+    @State private var departureMinutes = 7 * 60
+    @State private var routineDays: Set<Int> = [1, 2, 3, 4, 5]
+    @State private var routineWeekend: WeeklySchedule.WeekendTimes?
+    @State private var routineTarget = 80
+    @State private var routineSaved = false
+    @State private var routineFromTesla = false
+    // You: kept on this iPhone.
+    @AppStorage(OwnerName.key) private var ownerName = ""
+    @State private var typedName = ""
+    // Home: an address looked up on this iPhone, or wherever the Tesla is parked now.
+    @State private var homePlace: HomePlace?
+    @State private var homeFromCar = false
+    @State private var changingHome = false
+    @State private var savingHome = false
+    @State private var homeSummary: String?
+    @State private var typingAddress = false
     @FocusState private var focusedField: Field?
 
-    private enum Field { case code, network, password }
+    private enum Field { case code, network, password, name }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,6 +96,8 @@ struct OnboardingView: View {
             }
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
+            // With the keyboard up, the name screen keeps its field in view rather than its picture.
+            .defaultScrollAnchor(step == .name ? .bottom : .top)
             VStack(spacing: 10) { actions }
                 .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 16)
                 .frame(maxWidth: 560).frame(maxWidth: .infinity)
@@ -98,17 +133,32 @@ struct OnboardingView: View {
 
     // MARK: Progress
 
+    /// Five parts: you, the box (plug in, pair, Wi-Fi), the car, home, the routine.
+    private static func part(_ step: Step) -> Int {
+        switch step {
+        case .welcome, .name: 0
+        case .plugIn, .find, .wifi: 1
+        case .car: 2
+        case .home: 3
+        case .routine, .done: 4
+        }
+    }
+
+    /// The catch-up has your name, then home when there is a Tesla.
+    private var parts: Int { catchUp ? (asksHome ? 2 : 1) : 5 }
+    private var currentPart: Int { catchUp ? (step == .name ? 0 : 1) : Self.part(step) }
+
     private var progress: some View {
         HStack(spacing: 6) {
-            ForEach([Step.plugIn, .find, .wifi, .car], id: \.self) { item in
+            ForEach(0..<parts, id: \.self) { item in
                 Capsule()
-                    .fill(item.rawValue <= step.rawValue ? SPARCTheme.spark : Color(white: 0.18))
-                    .frame(width: item == step ? 26 : 8, height: 8)
+                    .fill(item <= currentPart ? SPARCTheme.spark : Color(white: 0.18))
+                    .frame(width: item == currentPart ? 26 : 8, height: 8)
             }
         }
-        .opacity(step == .welcome || step == .done ? 0 : 1)
+        .opacity(step == .welcome || step == .done || parts == 1 ? 0 : 1)
         .accessibilityElement()
-        .accessibilityLabel("Setup step \(max(1, min(4, step.rawValue))) of 4")
+        .accessibilityLabel("Setup step \(currentPart + 1) of \(parts)")
     }
 
     // MARK: Screens
@@ -116,10 +166,13 @@ struct OnboardingView: View {
     @ViewBuilder private var content: some View {
         switch step {
         case .welcome: welcome
+        case .name: name
         case .plugIn: plugIn
         case .find: find
         case .wifi: wifi
         case .car: car
+        case .home: home
+        case .routine: routine
         case .done: done
         }
     }
@@ -131,11 +184,39 @@ struct OnboardingView: View {
             subtitle("Pair your SPARC box to manage home charging.")
             VStack(alignment: .leading, spacing: 18) {
                 bullet("dollarsign.circle", "Explore a charging plan based on ComEd hourly rates")
-                bullet("alarm", "Set a weekly routine for the virtual car")
+                bullet("alarm", "Tell SPARC your routine; it learns your habits as you charge")
                 bullet("bolt.car", "Connect a compatible Tesla for manual controls")
             }
             .padding(.top, 36)
         }
+    }
+
+    private var name: some View {
+        VStack(spacing: 0) {
+            // Smaller, so the picture, question and field all fit above the keyboard.
+            icon("hand.wave.fill", size: 32, diameter: 76)
+            title("What should we call you?").padding(.top, 20)
+            subtitle("SPARC greets you by name. It stays on this iPhone.")
+            TextField("", text: $typedName, prompt: Text("Your first name").foregroundStyle(Color(white: 0.4)))
+                .textContentType(.givenName)
+                .textInputAutocapitalization(.words)
+                .autocorrectionDisabled()
+                .submitLabel(.continue)
+                .multilineTextAlignment(.center)
+                .sparcFont(24, weight: .bold)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 18)
+                .sparcSurface(radius: 22)
+                .focused($focusedField, equals: .name)
+                .onSubmit { saveName() }
+                .onChange(of: typedName) { _, value in
+                    if value.count > OwnerName.maxLength { typedName = String(value.prefix(OwnerName.maxLength)) }
+                }
+                .accessibilityLabel("Your first name")
+                .accessibilityIdentifier("onboarding.nameField")
+                .padding(.top, 32)
+        }
+        .onAppear { focusedField = .name }
     }
 
     private var plugIn: some View {
@@ -309,8 +390,7 @@ struct OnboardingView: View {
                 title("Finding your Tesla…").padding(.top, 24)
                 errorLine
             } else if store.activeConnectionMode == .tesla {
-                successMark
-                title("Your Tesla is connected").padding(.top, 24)
+                connectedCar
             } else {
                 icon("checkmark.shield", size: 44)
                 title("Approve SPARC in the Tesla app").padding(.top, 24)
@@ -326,23 +406,211 @@ struct OnboardingView: View {
         }
     }
 
+    /// The car as Tesla describes it: its picture, name, model and paint, and what it says right now.
+    @ViewBuilder private var connectedCar: some View {
+        let tesla = store.connections?.tesla
+        let reading = tesla?.chargeState
+        let facts = TeslaSetupFacts(tesla)
+        VStack(spacing: 0) {
+            ControllerVehicleView(charging: false, glow: false)
+                .frame(maxWidth: 380)
+                .padding(.top, 4)
+            Label("Connected", systemImage: "checkmark.circle.fill")
+                .sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.spark)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(SPARCTheme.spark.opacity(0.12), in: Capsule())
+                .padding(.top, 8)
+            title(facts.carName ?? "Your Tesla").padding(.top, 12)
+            if let line = carLine { subtitle(line) }
+            HStack(spacing: 8) {
+                if let battery = reading?.batteryPercent, battery.isFinite {
+                    factChip("battery.75percent", "\(Int(battery.rounded()))%")
+                }
+                if let limit = facts.limitPercent { factChip("gauge.with.needle", "Limit \(limit)%") }
+                if let reading { factChip(reading.pluggedIn ? "powerplug.fill" : "powerplug", reading.pluggedIn ? "Plugged in" : "Unplugged") }
+            }
+            .padding(.top, 20)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("onboarding.carFacts")
+        }
+    }
+
+    /// "Model 3 · Pearl White", from Tesla's own description of the car.
+    private var carLine: String? {
+        let tesla = store.connections?.tesla
+        let look = tesla?.vehicles?.first(where: { $0.id == tesla?.vehicleId })?.look
+        let paint = look?.exteriorColor.map { color in
+            color.reduce(into: "") { text, ch in
+                if ch.isUppercase, let last = text.last, last.isLowercase { text.append(" ") }
+                text.append(ch)
+            }
+        }
+        let parts = [store.profileTeslaModel?.title, paint].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func factChip(_ symbol: String, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(SPARCTheme.spark)
+            Text(text).sparcFont(13, weight: .semibold).monospacedDigit()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Color(white: 0.09), in: Capsule())
+        .overlay(Capsule().stroke(Color(white: 0.16)))
+    }
+
+    @ViewBuilder private var home: some View {
+        let tesla = store.connections?.tesla
+        let carName = TeslaSetupFacts(tesla).carName ?? "your Tesla"
+        VStack(spacing: 0) {
+            // While you type, the picture and explanation make room for the address suggestions.
+            if !typingAddress {
+                icon("house.fill", size: 42).padding(.bottom, 24)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+            title("Where's home?")
+            if !typingAddress {
+                subtitle("SPARC plans charging only at home. Anywhere else, \(carName) charges as usual and SPARC stays out of the way.")
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                if tesla?.homeSet == true, !changingHome {
+                    savedHome(tesla?.home)
+                } else {
+                    if tesla?.permissions?.location == true, !typingAddress {
+                        carIsHomeOption(carName)
+                        Text("or").sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.tertiary)
+                            .frame(maxWidth: .infinity)
+                    }
+                    HomeAddressPicker(place: $homePlace, searching: $typingAddress)
+                        .onChange(of: homePlace) { _, value in if value != nil { homeFromCar = false } }
+                }
+                if tesla?.permissions?.location == false, !typingAddress { TeslaLocationNote(carName: carName) }
+            }
+            .padding(.top, typingAddress ? 18 : 28)
+            if let message = store.errorMessage {
+                Text(message).sparcFont(13).foregroundStyle(SPARCTheme.warning)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+                    .accessibilityIdentifier("onboarding.error")
+            }
+        }
+    }
+
+    private func carIsHomeOption(_ carName: String) -> some View {
+        Button { homeFromCar.toggle(); if homeFromCar { homePlace = nil } } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "car.side.fill").font(.system(size: 20)).foregroundStyle(SPARCTheme.spark)
+                    .frame(width: 40, height: 40).background(SPARCTheme.spark.opacity(0.12), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(carName.prefix(1).uppercased() + carName.dropFirst()) is home right now").sparcFont(16, weight: .semibold)
+                    Text("Use where it's parked").sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: homeFromCar ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22)).foregroundStyle(homeFromCar ? SPARCTheme.spark : SPARCTheme.tertiary)
+            }
+            .padding(16)
+            .sparcSurface(radius: 20)
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(homeFromCar ? SPARCTheme.spark.opacity(0.7) : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .accessibilityAddTraits(homeFromCar ? .isSelected : [])
+        .accessibilityIdentifier("onboarding.homeFromCar")
+    }
+
+    private func savedHome(_ saved: ControllerConnections.Tesla.Home?) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "house.fill").foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Home saved").sparcFont(16, weight: .semibold)
+                Text(saved?.label ?? "Where your Tesla was parked").sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("Change") { changingHome = true; store.errorMessage = nil }
+                .sparcFont(14, weight: .semibold).foregroundStyle(SPARCTheme.spark)
+        }
+        .padding(16)
+        .sparcSurface(radius: 20)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("onboarding.homeSaved")
+    }
+
+    private var routine: some View {
+        let facts = TeslaSetupFacts(store.activeConnectionMode == .tesla ? store.connections?.tesla : nil)
+        return VStack(spacing: 0) {
+            icon("clock", size: 44)
+            title("Your charging routine").padding(.top, 24)
+            subtitle("When do you plug in and when do you leave? SPARC charges in the cheapest hours in between and has your car ready on time.")
+            if routineFromTesla, !facts.isEmpty {
+                Label("Filled in from your Tesla", systemImage: "sparkles")
+                    .sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.spark)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(SPARCTheme.spark.opacity(0.12), in: Capsule())
+                    .padding(.top, 18)
+                    .accessibilityIdentifier("onboarding.fromTesla")
+            }
+            if let mode = facts.ownSchedule {
+                ownScheduleNote(facts, mode: mode).padding(.top, 18)
+            }
+            RoutineSetupForm(plugInMinutes: $plugInMinutes, departureMinutes: $departureMinutes,
+                             days: $routineDays, weekend: $routineWeekend, targetPercent: $routineTarget)
+                .padding(.top, 24)
+            Text("SPARC only manages charging between these times. Outside them your car charges as it normally would.")
+                .sparcFont(13).foregroundStyle(SPARCTheme.tertiary)
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
+            if let message = store.errorMessage {
+                Text(message).sparcFont(13).foregroundStyle(SPARCTheme.warning)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+                    .accessibilityIdentifier("onboarding.error")
+            }
+        }
+    }
+
+    /// The car's own Scheduled Charging would start it at its own time, even while SPARC waits for cheaper hours.
+    private func ownScheduleNote(_ facts: TeslaSetupFacts, mode: String) -> some View {
+        let when = mode == "startAt" ? facts.ownStartMinutes.map { "starts charging at \(clock($0))" } ?? "starts charging at a set time"
+                                     : "finishes charging by its departure time"
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(SPARCTheme.warning).accessibilityHidden(true)
+            Text("\(facts.carName ?? "Your Tesla") has its own Scheduled Charging on: it \(when). Turn it off in the Tesla app so the car doesn't start charging while SPARC waits for cheaper hours.")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SPARCTheme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(SPARCTheme.warning.opacity(0.3)))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("onboarding.ownSchedule")
+    }
+
     private var done: some View {
         VStack(spacing: 0) {
             successMark
-            title("You're all set").padding(.top, 24)
+            title(OwnerName.first(ownerName).map { "You're all set, \($0)" } ?? "You're all set").padding(.top, 24)
             subtitle(store.activeConnectionMode == .tesla
                      ? "Start or stop charging and set a charge limit from Home."
                      : "Open Home to see your virtual car and charging plan.")
             VStack(alignment: .leading, spacing: 16) {
                 bullet("checkmark.circle.fill", (manager.savedController?.displayName).map { "\($0) connected" } ?? "SPARC box connected")
                 bullet(carSummary.symbol, carSummary.text)
+                if let homeSummary { bullet("house.fill", homeSummary) }
+                if routineSaved {
+                    bullet("checkmark.circle.fill", "You plug in around \(clock(plugInMinutes)) and leave at \(clock(departureMinutes))"
+                           + (routineWeekend != nil && store.weekly.weekend != nil ? ", other times on weekends" : ""))
+                }
             }
             .padding(.top, 32)
         }
     }
 
     private var carSummary: (symbol: String, text: String) {
-        if store.activeConnectionMode == .tesla { return ("checkmark.circle.fill", "Charging your \(store.chargingCarName)") }
+        if store.activeConnectionMode == .tesla { return ("checkmark.circle.fill", "\(store.chargingCarName) connected") }
         if store.isWaitingForTeslaApproval { return ("clock", "Your Tesla takes over as soon as you approve SPARC in the Tesla app") }
         return ("checkmark.circle.fill", "Using the demo car. Connect your own car any time in Settings")
     }
@@ -352,10 +620,15 @@ struct OnboardingView: View {
     @ViewBuilder private var actions: some View {
         switch step {
         case .welcome:
-            primary("Get started") { start() }.accessibilityIdentifier("onboarding.start")
+            primary("Get started") { go(.name) }.accessibilityIdentifier("onboarding.start")
             Link("Privacy Policy", destination: SPARCPrivacyPolicy.url)
                 .foregroundStyle(SPARCTheme.spark)
                 .frame(minHeight: 44)
+        case .name:
+            primary("Continue") { saveName() }
+                .disabled(OwnerName.clean(typedName) == nil)
+                .accessibilityIdentifier("onboarding.saveName")
+            quiet("Skip") { focusedField = nil; start() }
         case .plugIn:
             primary("It's plugged in") { go(.find) }.accessibilityIdentifier("onboarding.pluggedIn")
         case .find:
@@ -396,7 +669,7 @@ struct OnboardingView: View {
                         primary("Use the demo car") { useDemoCar() }
                     }
                 } else if store.activeConnectionMode == .tesla {
-                    primary("Continue") { go(.done) }
+                    primary("Looks right") { go(.home) }.accessibilityIdentifier("onboarding.carContinue")
                 } else if tesla?.vehicleId != nil {
                     if let url = tesla?.keyPairingURL {
                         primary("Open the Tesla app") {
@@ -407,12 +680,25 @@ struct OnboardingView: View {
                     }
                     quiet("Finish later") {
                         if let id = tesla?.vehicleId { store.waitForTeslaApproval(of: id) }
-                        go(.done)
+                        go(.home)
                     }
                 } else {
                     quiet("Use the demo car instead") { useDemoCar() }
                 }
             }
+        case .home:
+            if store.connections?.tesla.homeSet == true, !changingHome {
+                primary("Continue") { afterHome() }.accessibilityIdentifier("onboarding.homeContinue")
+            } else {
+                primary("Save home", busy: savingHome) { Task { await saveHome() } }
+                    .disabled((homePlace == nil && !homeFromCar) || savingHome)
+                    .accessibilityIdentifier("onboarding.saveHome")
+                quiet("Skip for now") { store.errorMessage = nil; afterHome() }
+            }
+        case .routine:
+            primary("Save my routine", busy: store.busy) { Task { await saveRoutine() } }
+                .accessibilityIdentifier("onboarding.saveRoutine")
+            quiet("Skip for now") { store.errorMessage = nil; go(.done) }
         case .done:
             primary("Go to Home") { onFinish() }.accessibilityIdentifier("onboarding.finish")
         }
@@ -426,12 +712,39 @@ struct OnboardingView: View {
 
     /// Coming back mid-setup (the app was closed after pairing) continues where it stopped.
     private func resume() {
+        if catchUp {
+            if step == .welcome { go(.name) }
+            return
+        }
         UserDefaults.standard.set(true, forKey: OnboardingState.startedKey)
+        #if DEBUG
+        // UI tests open one step directly: `--onboarding --onboarding-step routine`.
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--uitesting"), let index = arguments.firstIndex(of: "--onboarding-step"),
+           arguments.indices.contains(index + 1), let named = Step.allCases.first(where: { "\($0)" == arguments[index + 1] }) {
+            if step == .welcome { go(named) }
+            return
+        }
+        #endif
         if manager.savedController != nil, step.rawValue < Step.wifi.rawValue { go(.wifi) }
     }
 
     private func start() {
+        if catchUp {
+            go(asksHome ? .home : .done)
+            return
+        }
         go(manager.savedController != nil ? .wifi : .plugIn)
+    }
+
+    /// The catch-up asks for home only when a Tesla is chosen and has none yet.
+    private var asksHome: Bool {
+        guard let tesla = store.connections?.tesla else { return false }
+        return tesla.authorized == true && tesla.vehicleId != nil && tesla.homeSet != true
+    }
+
+    private func afterHome() {
+        go(catchUp ? .done : .routine)
     }
 
     private func go(_ next: Step) {
@@ -441,8 +754,29 @@ struct OnboardingView: View {
         case .find: search()
         case .wifi: Task { await checkWiFi() }
         case .car: Task { await loadCar() }
+        case .name: typedName = ownerName
+        case .home: store.errorMessage = nil; changingHome = false
+        case .routine: loadRoutine()
         default: break
         }
+    }
+
+    private func saveName() {
+        guard let name = OwnerName.clean(typedName) else { return }
+        ownerName = name
+        focusedField = nil
+        start()
+    }
+
+    private func saveHome() async {
+        savingHome = true
+        defer { savingHome = false }
+        let place = homeFromCar ? nil : homePlace
+        await store.saveTeslaHome(place)
+        guard store.errorMessage == nil, step == .home else { return }
+        let car = TeslaSetupFacts(store.connections?.tesla).carName ?? "your Tesla"
+        homeSummary = place?.cleanLabel.map { "Home: \($0)" } ?? "Home is where \(car) is parked now"
+        afterHome()
     }
 
     private func search() {
@@ -540,21 +874,60 @@ struct OnboardingView: View {
         }
     }
 
+    /// Connected: the car step now shows the car itself, and "Looks right" goes on to home.
     private func teslaAdvanced() {
         guard step == .car, choseTesla, store.activeConnectionMode == .tesla else { return }
         store.errorMessage = nil
-        Task {
-            try? await Task.sleep(for: .seconds(1.2))
-            if step == .car { go(.done) }
-        }
     }
 
     private func useDemoCar() {
         store.cancelTeslaActivation()
         store.chooseCarProfile("virtual")
         store.errorMessage = nil
+        go(.routine)
+    }
+
+    /// Starts from what the Pi already has: its weekly routine, and your plug-in time if you gave one before. With no
+    /// routine on yet, the Tesla's own departure time and charge limit fill it in.
+    private func loadRoutine() {
+        store.errorMessage = nil
+        let weekly = store.weekly
+        departureMinutes = weekly.departureMinutes
+        if !weekly.days.isEmpty { routineDays = weekly.days }
+        routineTarget = [80, 90, 100].min(by: { abs($0 - weekly.targetPercent) < abs($1 - weekly.targetPercent) }) ?? 80
+        routineFromTesla = false
+        if !weekly.enabled, store.activeConnectionMode == .tesla {
+            let facts = TeslaSetupFacts(store.connections?.tesla)
+            if let departure = facts.departureMinutes { departureMinutes = departure; routineFromTesla = true }
+            if let target = facts.targetChoice { routineTarget = target; routineFromTesla = true }
+        }
+        routineWeekend = weekly.weekend
+        // The routine's own plug-in time, else the one SPARC learned or you told it before.
+        if let saved = weekly.plugInMinutes { plugInMinutes = saved; return }
+        if let saved = store.chargingHabits?.plugInMinutes { plugInMinutes = saved }
+        Task {
+            await store.refreshChargingHabits()
+            if step == .routine, store.weekly.plugInMinutes == nil, let saved = store.chargingHabits?.plugInMinutes {
+                plugInMinutes = saved
+            }
+        }
+    }
+
+    private func saveRoutine() async {
+        var schedule = store.weekly
+        schedule.departureMinutes = departureMinutes
+        schedule.days = routineDays
+        schedule.targetPercent = routineTarget
+        schedule.enabled = true
+        schedule.plugInMinutes = plugInMinutes
+        schedule.weekend = routineWeekend
+        await store.saveWeekly(schedule.readyToSave(plugInFallback: plugInMinutes))
+        guard store.errorMessage == nil, step == .routine else { return }
+        routineSaved = true
         go(.done)
     }
+
+    private func clock(_ minutes: Int) -> String { SPARCFormat.time(SPARCFormat.clockDate(minutes)) }
 
     private func openSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -580,9 +953,9 @@ struct OnboardingView: View {
         .accessibilityHidden(true)
     }
 
-    private func icon(_ name: String, size: CGFloat) -> some View {
+    private func icon(_ name: String, size: CGFloat, diameter: CGFloat = 104) -> some View {
         Image(systemName: name).font(.system(size: size, weight: .semibold)).foregroundStyle(SPARCTheme.spark)
-            .frame(width: 104, height: 104)
+            .frame(width: diameter, height: diameter)
             .background(SPARCTheme.spark.opacity(0.10), in: Circle())
             .overlay(Circle().stroke(SPARCTheme.spark.opacity(0.25)))
             .accessibilityHidden(true)

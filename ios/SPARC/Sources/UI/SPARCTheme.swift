@@ -341,6 +341,7 @@ struct SPARCActionButton: View {
     var height: CGFloat = 56
     var busy = false
     var action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
@@ -353,6 +354,8 @@ struct SPARCActionButton: View {
             .foregroundStyle(foreground)
             .background(background, in: Capsule())
             .overlay(Capsule().stroke(border, lineWidth: 1))
+            // A button that can't be used yet looks it (a busy one keeps its colour and shows its spinner).
+            .opacity(isEnabled || busy ? 1 : 0.4)
         }
         .buttonStyle(SPARCPressStyle())
         .disabled(busy)

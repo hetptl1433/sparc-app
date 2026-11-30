@@ -1495,6 +1495,8 @@ private struct ProfileSettingsView: View {
     @EnvironmentObject private var provisioning: ProvisioningManager
     @Environment(\.sparcToast) private var toast
     @State private var name = ""
+    @AppStorage(OwnerName.key) private var ownerName = ""
+    @State private var ownerDraft = ""
     @State private var loaded = false
     @State private var confirmDisconnect = false
     @State private var confirmReset = false
@@ -1512,6 +1514,10 @@ private struct ProfileSettingsView: View {
             insightsPageTitle("Profile")
             if let message = actionError ?? store.errorMessage { notice(message).padding(.top, 14) }
             header.padding(.top, 18)
+
+            label("Your name")
+            ownerCard
+            footnote("Home greets you with it. It stays on this iPhone.")
 
             label("Name of your SPARC box")
             nameCard
@@ -1573,6 +1579,25 @@ private struct ProfileSettingsView: View {
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var ownerCard: some View {
+        TextField("", text: $ownerDraft, prompt: Text("Your first name").foregroundStyle(Color(white: 0.4)))
+            .sparcFont(17, weight: .semibold)
+            .textContentType(.givenName)
+            .textInputAutocapitalization(.words)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .onAppear { ownerDraft = ownerName }
+            .onChange(of: ownerDraft) { _, value in
+                if value.count > OwnerName.maxLength { ownerDraft = String(value.prefix(OwnerName.maxLength)) }
+                ownerName = OwnerName.clean(ownerDraft) ?? ""
+            }
+            .accessibilityLabel("Your name")
+            .accessibilityIdentifier("profile.ownerName")
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(minHeight: 60)
+            .sparcSurface(radius: 22)
     }
 
     private var nameCard: some View {

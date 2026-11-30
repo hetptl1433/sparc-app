@@ -30,14 +30,46 @@ struct WeeklySchedule: Codable, Equatable, Sendable {
     var enabled: Bool
     var mode: ChargingMode
     var fixedStartMinutes: Int
+    /// When you usually plug in. SPARC manages charging only from then until you leave; outside that it leaves the
+    /// car alone. nil on a routine saved before this (the night then opens at 6 PM).
+    var plugInMinutes: Int? = nil
+    /// Other times for Friday and Saturday nights (Saturday and Sunday mornings). nil: the same as the other days.
+    var weekend: WeekendTimes? = nil
+
+    struct WeekendTimes: Codable, Equatable, Sendable {
+        var plugInMinutes: Int
+        var departureMinutes: Int
+    }
 
     static let `default` = WeeklySchedule(targetPercent: 80, departureMinutes: 420,
                                          days: [1, 2, 3, 4, 5], enabled: true,
                                          mode: .smart, fixedStartMinutes: 60)
 
+    /// Mornings you leave: Monday to Friday, and Saturday and Sunday.
+    static let weekdayMornings: Set<Int> = [1, 2, 3, 4, 5]
+    static let weekendMornings: Set<Int> = [6, 7]
+    /// Before you set one: 6 PM, when the night opened before you could choose.
+    static let defaultPlugInMinutes = 18 * 60
+
+    /// Weekend times only mean something when the routine has both weekday and weekend mornings.
+    var offersWeekendTimes: Bool {
+        !days.isDisjoint(with: Self.weekdayMornings) && !days.isDisjoint(with: Self.weekendMornings)
+    }
+
+    /// What the Pi keeps: the cheapest hours, the plug-in time you see on screen, and weekend times only when they apply.
+    func readyToSave(plugInFallback: Int) -> WeeklySchedule {
+        var schedule = self
+        schedule.mode = .smart
+        schedule.plugInMinutes = plugInMinutes ?? plugInFallback
+        if !offersWeekendTimes { schedule.weekend = nil }
+        return schedule
+    }
+
     func validate() throws {
         guard (50...100).contains(targetPercent) else { throw ScheduleValidationError.target }
-        guard (0..<1440).contains(departureMinutes), (0..<1440).contains(fixedStartMinutes)
+        guard (0..<1440).contains(departureMinutes), (0..<1440).contains(fixedStartMinutes),
+              plugInMinutes.map({ (0..<1440).contains($0) }) ?? true,
+              weekend.map({ (0..<1440).contains($0.plugInMinutes) && (0..<1440).contains($0.departureMinutes) }) ?? true
         else { throw ScheduleValidationError.time }
         guard days.isSubset(of: Set(1...7)), !enabled || !days.isEmpty
         else { throw ScheduleValidationError.days }
@@ -209,6 +241,19 @@ struct ControllerConnections: Codable, Equatable, Sendable {
             var atHome: Bool? = nil
             /// How far from home, rounded to 100 m, when the car is away. The position itself stays on the Pi.
             var homeDistanceMeters: Int? = nil
+            /// The car's own Scheduled Charging and departure time from the Tesla app. Older Pis leave it out.
+            var carSchedule: CarSchedule? = nil
+            struct CarSchedule: Codable, Equatable, Sendable {
+                /// "off", "startAt" or "departBy".
+                var chargingMode: String
+                var startMinutes: Int?
+                var departureMinutes: Int?
+            }
+        }
+        /// The saved home for the selected car: how it was set ("car" or "address") and the address picked.
+        struct Home: Codable, Equatable, Sendable {
+            var source: String
+            var label: String?
         }
         /// What the owner allowed SPARC beyond charging when signing in with Tesla.
         struct Permissions: Codable, Equatable, Sendable {
@@ -259,6 +304,8 @@ struct ControllerConnections: Codable, Equatable, Sendable {
         /// For the selected car. Older Pis leave these out.
         var permissions: Permissions? = nil
         var homeSet: Bool? = nil
+        /// Older Pis leave it out.
+        var home: Home? = nil
     }
     var revision: Int
     var mode: ControllerConnectionMode
@@ -408,6 +455,8 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
     var savingsAvailable: Bool? = nil
     var scheduleAvailable: Bool? = nil
     var targetAvailable: Bool? = nil
+    /// The Pi's question about the Tesla's latest plug-in (wait for cheaper hours, or charge now), while it is open.
+    var chargingQuestion: ChargingQuestion? = nil
 
     /// A current Pi runs the nightly schedule on the Tesla exactly as on the virtual car; an older one leaves
     /// the Tesla to the owner's taps (manualOnly).
@@ -440,6 +489,7 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
 
     func validate() throws {
         try control?.validate()
+        try chargingQuestion?.validate()
         guard nextChargeAt?.timeIntervalSince1970.isFinite != false else { throw SnapshotError.invalid }
         guard (0...100).contains(batteryPercent), (50...100).contains(targetPercent),
               !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

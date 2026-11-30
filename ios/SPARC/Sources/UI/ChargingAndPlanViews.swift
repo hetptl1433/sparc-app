@@ -883,6 +883,8 @@ private struct PlanContent: View {
             if draft == baseline { draft = updated }
             baseline = updated
         }
+        // Until you set a plug-in time, the routine starts from the one SPARC learned.
+        .task { if store.chargingHabits == nil, store.activeConnectionMode == .tesla { await store.refreshChargingHabits() } }
         .onChange(of: draft) {
             justSaved = false
             weeklyMessage = nil
@@ -1075,7 +1077,7 @@ private struct PlanContent: View {
             return
         }
         // Like the Pi's Schedule screen, the routine always charges in the cheapest hours.
-        draft.mode = .smart
+        draft = draft.readyToSave(plugInFallback: WeeklyRoutineCard.plugInFallback(store))
         let schedule = draft
         Task { @MainActor in
             await store.saveWeekly(schedule)
@@ -1440,6 +1442,7 @@ private struct WeeklyRoutineCard: View {
     var onSave: () -> Void
     var onBlockedDay: () -> Void = {}
 
+    @EnvironmentObject private var store: AppStore
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1460,13 +1463,15 @@ private struct WeeklyRoutineCard: View {
                     .frame(minHeight: 44)
                     .accessibilityIdentifier("schedule.enabled")
             }
-            Text("SPARC charges in the cheapest hours and has your car ready on time.")
+            Text("Between when you plug in and when you leave, SPARC charges in the cheapest hours. Outside those times it leaves your car alone.")
                 .sparcFont(13).foregroundStyle(SPARCTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2).padding(.horizontal, 2)
+                .accessibilityIdentifier("schedule.explainer")
 
-            Text("Days").sparcFont(12.5, weight: .semibold).foregroundStyle(SPARCTheme.muted)
+            Text("Days you leave").sparcFont(12.5, weight: .semibold).foregroundStyle(SPARCTheme.muted)
                 .padding(.top, 18)
+            RoutineDayPresets(days: $draft.days, identifier: "schedule.days").padding(.top, 8)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: typeSize.isAccessibilitySize ? 4 : 7), spacing: 6) {
                 ForEach(1...7, id: \.self) { day in dayChip(day) }
             }
@@ -1474,17 +1479,56 @@ private struct WeeklyRoutineCard: View {
             .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: draft.days)
 
             divider.padding(.top, 18)
-            RoutineStepperRow(title: "Leave at",
-                              value: SPARCFormat.time(SPARCFormat.clockDate(draft.departureMinutes)),
+            RoutineStepperRow(title: splitWeekend ? "Weeknights, plug in around" : "Plug in around",
+                              value: Self.clock(plugIn),
+                              valueID: "schedule.plugIn",
+                              earlierLabel: "Plug in 15 minutes earlier", laterLabel: "Plug in 15 minutes later",
+                              earlierID: "schedule.plugIn.earlier", laterID: "schedule.plugIn.later",
+                              onEarlier: { draft.plugInMinutes = Self.wrap(plugIn - 15) },
+                              onLater: { draft.plugInMinutes = Self.wrap(plugIn + 15) })
+                .padding(.top, 16)
+            RoutineStepperRow(title: splitWeekend ? "Weekdays, leave at" : "Leave at",
+                              value: Self.clock(draft.departureMinutes),
                               valueID: "schedule.departure",
                               earlierLabel: "Leave 15 minutes earlier", laterLabel: "Leave 15 minutes later",
                               earlierID: "schedule.departure.earlier", laterID: "schedule.departure.later",
-                              onEarlier: { stepDeparture(-15) }, onLater: { stepDeparture(15) })
-                .padding(.top, 16)
-            Text("Charged by \(SPARCFormat.time(SPARCFormat.clockDate((draft.departureMinutes + 1410) % 1440)))")
+                              onEarlier: { draft.departureMinutes = Self.clamp(draft.departureMinutes - 15) },
+                              onLater: { draft.departureMinutes = Self.clamp(draft.departureMinutes + 15) })
+                .padding(.top, 14)
+            Text("Charged by \(Self.clock((draft.departureMinutes + 1410) % 1440))")
                 .sparcFont(13).foregroundStyle(SPARCTheme.tertiary).monospacedDigit()
                 .padding(.top, 6)
                 .accessibilityIdentifier("schedule.chargedBy")
+
+            if draft.offersWeekendTimes {
+                divider.padding(.top, 16)
+                WeekendTimesToggle(weekend: $draft.weekend, plugInMinutes: plugIn, departureMinutes: draft.departureMinutes,
+                                   identifier: "schedule.weekend")
+                    .padding(.top, 12)
+                if let weekend = draft.weekend {
+                    RoutineStepperRow(title: "Weekends, plug in around",
+                                      value: Self.clock(weekend.plugInMinutes),
+                                      valueID: "schedule.weekend.plugIn",
+                                      earlierLabel: "Weekend plug-in 15 minutes earlier", laterLabel: "Weekend plug-in 15 minutes later",
+                                      earlierID: "schedule.weekend.plugIn.earlier", laterID: "schedule.weekend.plugIn.later",
+                                      onEarlier: { draft.weekend?.plugInMinutes = Self.wrap(weekend.plugInMinutes - 15) },
+                                      onLater: { draft.weekend?.plugInMinutes = Self.wrap(weekend.plugInMinutes + 15) })
+                        .padding(.top, 14)
+                    RoutineStepperRow(title: "Weekends, leave at",
+                                      value: Self.clock(weekend.departureMinutes),
+                                      valueID: "schedule.weekend.departure",
+                                      earlierLabel: "Weekend leave 15 minutes earlier", laterLabel: "Weekend leave 15 minutes later",
+                                      earlierID: "schedule.weekend.departure.earlier", laterID: "schedule.weekend.departure.later",
+                                      onEarlier: { draft.weekend?.departureMinutes = Self.clamp(weekend.departureMinutes - 15) },
+                                      onLater: { draft.weekend?.departureMinutes = Self.clamp(weekend.departureMinutes + 15) })
+                        .padding(.top, 14)
+                    Text("Charged by \(Self.clock((weekend.departureMinutes + 1410) % 1440)) on Saturdays and Sundays")
+                        .sparcFont(13).foregroundStyle(SPARCTheme.tertiary).monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 6)
+                        .accessibilityIdentifier("schedule.weekend.chargedBy")
+                }
+            }
 
             divider.padding(.top, 16)
             RoutineTargetControl(target: Binding(get: { Double(draft.targetPercent) },
@@ -1511,7 +1555,22 @@ private struct WeeklyRoutineCard: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sparcSurface(radius: 28)
+        .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: draft.offersWeekendTimes)
+        .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: draft.weekend != nil)
     }
+
+    /// The plug-in time on screen: the routine's own, else what SPARC learned or you told it, else 6 PM. Saving keeps it.
+    private var plugIn: Int { draft.plugInMinutes ?? Self.plugInFallback(store) }
+    private var splitWeekend: Bool { draft.offersWeekendTimes && draft.weekend != nil }
+
+    static func plugInFallback(_ store: AppStore) -> Int {
+        store.chargingHabits?.plugInMinutes ?? WeeklySchedule.defaultPlugInMinutes
+    }
+
+    private static func clock(_ minutes: Int) -> String { SPARCFormat.time(SPARCFormat.clockDate(minutes)) }
+    /// Plug-in times go round the clock (11:45 PM, then 12:00 AM); leave times stop at the ends of the day.
+    private static func wrap(_ minutes: Int) -> Int { (minutes % 1440 + 1440) % 1440 }
+    private static func clamp(_ minutes: Int) -> Int { min(1425, max(0, minutes)) }
 
     private var divider: some View {
         Rectangle().fill(Color(white: 0.118)).frame(height: 1)
@@ -1540,10 +1599,6 @@ private struct WeeklyRoutineCard: View {
         .accessibilityLabel(Self.dayNames[day - 1])
         .accessibilityValue(on ? "Selected" : "Not selected")
         .accessibilityIdentifier("schedule.day.\(day)")
-    }
-
-    private func stepDeparture(_ delta: Int) {
-        draft.departureMinutes = min(1425, max(0, draft.departureMinutes + delta))
     }
 
 }
@@ -1778,8 +1833,7 @@ struct WeeklyScheduleEditor: View {
         validation = nil
         do { try draft.validate() }
         catch { validation = error.localizedDescription; return }
-        var schedule = draft
-        schedule.mode = .smart
+        let schedule = draft.readyToSave(plugInFallback: WeeklyRoutineCard.plugInFallback(store))
         Task {
             await store.saveWeekly(schedule)
             if store.errorMessage == nil { dismiss() }

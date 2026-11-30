@@ -5,6 +5,7 @@ struct SPARCRootView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var provisioning: ProvisioningManager
     @AppStorage(OnboardingState.doneKey) private var onboardingDone = false
+    @AppStorage(OnboardingState.aboutYouKey) private var askedAboutYou = false
     @State private var selectedTab: SPARCTab = .home
     @State private var sheet: HomeSheet?
     @State private var tabBarTop: CGFloat?
@@ -14,7 +15,12 @@ struct SPARCRootView: View {
         Group {
             // First launch (and after the SPARC box is removed) shows setup instead of an empty, offline Home.
             if OnboardingState.shows(done: onboardingDone, demo: store.isDemo) {
-                OnboardingView { selectedTab = .home; onboardingDone = true }
+                OnboardingView { selectedTab = .home; onboardingDone = true; askedAboutYou = true }
+                    .transition(.opacity)
+            } else if OnboardingState.showsCatchUp(done: onboardingDone, aboutYou: askedAboutYou, demo: store.isDemo,
+                                                   paired: provisioning.savedController != nil) {
+                // Set up before this version: just your name and home, once.
+                OnboardingView(catchUp: true) { selectedTab = .home; askedAboutYou = true }
                     .transition(.opacity)
             } else {
                 mainBody
@@ -249,11 +255,13 @@ private enum HomeTone {
 private struct HomeView: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage(SavingsComparison.storageKey) private var savingsComparison: SavingsComparison = .fixedPlan
+    @AppStorage(OwnerName.key) private var ownerName = ""
     @EnvironmentObject private var provisioning: ProvisioningManager
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sparcToast) private var toast
     @State private var showChargeSheet = false
+    @State private var checkingCar = false
 
     var onSettings: () -> Void
     var onSchedule: () -> Void
@@ -281,6 +289,10 @@ private struct HomeView: View {
                     header
                     pillRow.padding(.top, 10)
                     hero.padding(.top, 10)
+                    // SPARC's question about the Tesla's latest plug-in. Your plug-in time lives in the weekly routine.
+                    if let question = store.chargingQuestion {
+                        ChargingQuestionCard(question: question).padding(.top, 12)
+                    }
                     // The same page for every car. Only the virtual car keeps a smart-night streak.
                     if tesla == nil, store.smartNightStreak > 0 { streakCard.padding(.top, 12) }
                     tiles.padding(.top, 10)
@@ -301,6 +313,9 @@ private struct HomeView: View {
         .sheet(isPresented: $showChargeSheet) {
             ChargeNowSheet(details: chargeDetails, busy: store.busy, onCharge: startCharging, onWait: { showChargeSheet = false })
                 .preferredColorScheme(.dark)
+        }
+        .task(id: tesla != nil) {
+            if tesla != nil, store.chargingHabits == nil { await store.refreshChargingHabits() }
         }
     }
 
@@ -328,7 +343,7 @@ private struct HomeView: View {
                     Text(Self.dateLine(context.date))
                         .sparcFont(12, weight: .semibold).tracking(1)
                         .foregroundStyle(SPARCTheme.tertiary)
-                    Text(Self.greeting(context.date))
+                    Text(Self.greeting(context.date, name: OwnerName.first(ownerName)))
                         .sparcFont(30, weight: .bold).tracking(-0.9)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
@@ -359,11 +374,10 @@ private struct HomeView: View {
         "\(weekdayFormatter.string(from: date)) · \(SPARCFormat.time(date))".uppercased()
     }
 
-    private static func greeting(_ date: Date) -> String {
+    static func greeting(_ date: Date, name: String? = nil) -> String {
         let hour = ScheduleEngine.chicagoCalendar.component(.hour, from: date)
-        if hour < 12 { return "Good morning." }
-        if hour < 18 { return "Good afternoon." }
-        return "Good evening."
+        let part = hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening"
+        return name.map { "Good \(part), \($0)." } ?? "Good \(part)."
     }
 
     // MARK: Pills
@@ -599,6 +613,40 @@ private struct HomeView: View {
                     .accessibilityIdentifier("home.chargeStatusDetail")
             }
             Spacer(minLength: 0)
+            if tesla != nil, !store.isDemo { checkCarButton }
+        }
+    }
+
+    /// A small button to ask the Tesla for its latest reading, plugged in or not. An asleep car isn't woken:
+    /// the Pi asks Tesla without waking it, and keeps the last report when the car is still asleep.
+    private var checkCarButton: some View {
+        Button { Task { await checkCar() } } label: {
+            ZStack {
+                if checkingCar { ProgressView().controlSize(.small).tint(SPARCTheme.muted) }
+                else { Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold)).foregroundStyle(SPARCTheme.muted) }
+            }
+            .frame(width: 30, height: 30)
+            .background(SPARCTheme.control, in: Circle())
+            .overlay(Circle().stroke(SPARCTheme.controlLine, lineWidth: 1))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .disabled(checkingCar || store.busy)
+        .accessibilityLabel(checkingCar ? "Checking the car" : "Check the car again")
+        .accessibilityIdentifier("home.checkCar")
+    }
+
+    private func checkCar() async {
+        let before = store.profileTeslaReading?.updatedAt
+        checkingCar = true
+        await store.refreshTeslaChargingScreen()
+        checkingCar = false
+        guard store.errorMessage == nil, let tesla else { return }
+        if tesla.isAsleep, store.profileTeslaReading?.updatedAt == before {
+            toast("\(store.chargingCarName) is still asleep · last report kept")
+        } else {
+            toast("Up to date")
         }
     }
 

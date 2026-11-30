@@ -40,7 +40,10 @@ struct SPARCApp: App {
         let fixture = HistoryInterfaceFixture(requestDelay: delay, teslaCar: tesla, unpricedEnergy: arguments.contains("--unpriced-energy"),
                                               teslaState: teslaState, teslaExtras: !arguments.contains("--tesla-charging-only"),
                                               teslaRoutine: arguments.contains("--tesla-routine"),
-                                              profileName: arguments.firstIndex(of: "--profile-name").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil })
+                                              profileName: arguments.firstIndex(of: "--profile-name").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil },
+                                              chargingQuestion: arguments.firstIndex(of: "--charging-question").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil },
+                                              teslaOptions: Set(arguments.firstIndex(of: "--tesla-options").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }?
+                                                .split(separator: ",").map(String.init) ?? []))
         return AppStore(defaults: defaults, client: fixture, now: { HistoryInterfaceFixture.now },
                         arguments: [], controllerID: { "interface-test" }, controllerNameProvider: { nil })
     }

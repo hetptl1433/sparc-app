@@ -572,6 +572,12 @@ final class SPARCFlowTests: XCTestCase {
         XCTAssertFalse(app.buttons["home.settings"].exists, "Setup comes before Home on first launch")
         screenshot("onboarding-welcome")
         start.tap()
+        // Setup asks your name first; it stays on this iPhone.
+        let name = app.textFields["onboarding.nameField"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        name.tap()
+        name.typeText("Alex")
+        app.buttons["onboarding.saveName"].tap()
         let plugged = app.buttons["onboarding.pluggedIn"]
         XCTAssertTrue(plugged.waitForExistence(timeout: 5))
         plugged.tap()

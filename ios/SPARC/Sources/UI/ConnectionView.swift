@@ -12,6 +12,7 @@ struct TeslaConnectionSetupView: View {
     @State private var removingAccount: ControllerConnections.Tesla.Account?
     @State private var checkState = CheckState.idle
     @State private var awaitingApproval = false
+    @State private var editingHome = false
 
     private var tesla: ControllerConnections.Tesla? { store.connections?.tesla }
     private var connected: Bool { tesla?.authorized == true }
@@ -24,6 +25,7 @@ struct TeslaConnectionSetupView: View {
         ScrollView { pageContent }
         .background(SPARCTheme.background).scrollIndicators(.hidden)
         .navigationTitle("Tesla").navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $editingHome) { HomeAddressSheet() }
         .task {
             await store.refresh()
             if connected { await check() }
@@ -338,7 +340,7 @@ struct TeslaConnectionSetupView: View {
                     Text("Sign in with the Tesla account that has \(name(car)) and allow Vehicle Location and Vehicle Commands. Tesla groups waking with unlocking and remote start in Vehicle Commands; SPARC only ever uses it to wake the car.")
                         .sparcFont(12).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
                 }
-                if permissions.location { homeRow(tesla) }
+                homeRow(tesla, location: permissions.location)
             }
         }
     }
@@ -358,30 +360,49 @@ struct TeslaConnectionSetupView: View {
         .accessibilityValue(allowed ? "Allowed" : "Not allowed")
     }
 
-    @ViewBuilder private func homeRow(_ tesla: ControllerConnections.Tesla) -> some View {
+    @ViewBuilder private func homeRow(_ tesla: ControllerConnections.Tesla, location: Bool) -> some View {
         Rectangle().fill(SPARCTheme.line).frame(height: 1)
         if tesla.homeSet == true {
-            HStack(spacing: 12) {
-                Image(systemName: "house.fill").foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Home saved").sparcFont(15, weight: .semibold)
-                    Text(homeStatus(tesla.chargeState)).sparcFont(13).foregroundStyle(SPARCTheme.muted)
+            // The address gets the full width; the two buttons sit under it.
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "house.fill").foregroundStyle(SPARCTheme.spark).frame(width: 22)
+                        .padding(.top, 1).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tesla.home?.label ?? "Home saved").sparcFont(15, weight: .semibold)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(location ? homeStatus(tesla.chargeState) : "Allow Location to let SPARC tell when your Tesla is home.")
+                            .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("tesla.home")
-                Spacer(minLength: 8)
-                Button(store.pendingTeslaAction == .clearHome ? "Forgetting…" : "Forget") { Task { await store.teslaAction(.clearHome) } }
-                    .disabled(unavailable).foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
-                    .accessibilityIdentifier("tesla.clearHome")
+                HStack(spacing: 22) {
+                    Button("Change") { editingHome = true }
+                        .disabled(unavailable).frame(minHeight: 44)
+                        .accessibilityIdentifier("tesla.changeHome")
+                    Button(store.pendingTeslaAction == .clearHome ? "Forgetting…" : "Forget") { Task { await store.teslaAction(.clearHome) } }
+                        .disabled(unavailable).frame(minHeight: 44)
+                        .accessibilityIdentifier("tesla.clearHome")
+                }
+                .sparcFont(15, weight: .semibold).foregroundStyle(SPARCTheme.spark)
+                .padding(.leading, 34)
             }
         } else {
-            SPARCActionButton(title: store.pendingTeslaAction == .setHome ? "Saving…" : "Set home to where your Tesla is now",
-                              symbol: "house", kind: .primary, height: 48, busy: store.pendingTeslaAction == .setHome) {
-                Task { await store.teslaAction(.setHome) }
+            if location {
+                SPARCActionButton(title: store.pendingTeslaAction == .setHome ? "Saving…" : "Set home to where your Tesla is now",
+                                  symbol: "house", kind: .primary, height: 48, busy: store.pendingTeslaAction == .setHome) {
+                    Task { await store.teslaAction(.setHome) }
+                }
+                .disabled(unavailable)
+                .accessibilityIdentifier("tesla.setHome")
             }
-            .disabled(unavailable)
-            .accessibilityIdentifier("tesla.setHome")
-            Text("Do this while your Tesla is parked at home. The spot stays on your SPARC box; the app only learns whether the car is home.")
+            SPARCActionButton(title: "Enter your home address", symbol: "magnifyingglass",
+                              kind: location ? .tinted : .primary, height: 46) { editingHome = true }
+                .disabled(unavailable)
+                .accessibilityIdentifier("tesla.homeAddress")
+            Text("The spot stays on your SPARC box; the app only learns whether the car is home.")
                 .sparcFont(12).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
         }
     }

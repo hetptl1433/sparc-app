@@ -24,6 +24,9 @@ final class AppStore: ObservableObject {
     @Published private(set) var selectedCarProfile: String?
     @Published private(set) var sleepCalendarStatus: SleepCalendarStatus?
     @Published private(set) var campaign: CampaignSchedule?
+    /// When you usually plug in, from the Pi (nil until read, or on a Pi too old to learn it).
+    @Published private(set) var chargingHabits: ChargingHabits?
+    @Published private(set) var chargingHabitsMessage: String?
     @Published private(set) var campaignIsStale = true
     @Published private(set) var developerState: DeveloperVehicleState?
     @Published private(set) var developerStateIsStale = true
@@ -1120,6 +1123,19 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Saves the selected Tesla's home: `place`, looked up from its address, or where the car is now when nil.
+    func saveTeslaHome(_ place: HomePlace?) async {
+        guard let place else { await teslaAction(.setHome); return }
+        do { try place.validate() } catch { errorMessage = error.localizedDescription; return }
+        teslaCommandMessage = nil
+        pendingTeslaAction = .setHome
+        await teslaOperation { try await self.client.setTeslaHome(place) }
+        pendingTeslaAction = nil
+        if HomeRequest.isOlderPiRefusal(errorMessage) { errorMessage = HomeRequest.updateMessage }
+        guard errorMessage == nil else { return }
+        teslaCommandMessage = "Home saved. SPARC compares your Tesla with it each time it reads the car."
+    }
+
     func sendTeslaCommand(_ command: TeslaChargeCommand, value: Int? = nil, readBack: Bool = true) async {
         guard !busy, canSendTeslaCommands else {
             errorMessage = "Use Tesla for charging and refresh verification before sending a command."; return
@@ -1210,6 +1226,51 @@ final class AppStore: ObservableObject {
         }
         if !isDemo && errorMessage == nil { await refresh() }
     }
+    // MARK: Charging habits
+
+    /// The Pi's question about the Tesla's latest plug-in, while it is open.
+    var chargingQuestion: ChargingQuestion? {
+        guard !isDemo, activeConnectionMode == .tesla, let question = snapshot.chargingQuestion else { return nil }
+        if let decide = question.decideAt, decide <= now() { return nil }
+        return question
+    }
+
+    func refreshChargingHabits() async {
+        guard !isDemo else { return }
+        do {
+            let value = try await client.fetchChargingHabits()
+            if chargingHabits != value { chargingHabits = value }
+            chargingHabitsMessage = nil
+        } catch where isCancellation(error) {
+        } catch {
+            chargingHabitsMessage = error.localizedDescription
+        }
+    }
+
+    /// Saves the time you usually plug in. The demo keeps it on this iPhone only.
+    func saveChargingHabits(plugInMinutes: Int?) async {
+        guard !busy else { return }
+        if let plugInMinutes, !(0..<1440).contains(plugInMinutes) { errorMessage = ScheduleValidationError.time.localizedDescription; return }
+        await perform {
+            if self.isDemo {
+                var local = self.chargingHabits ?? .empty
+                local.answer = plugInMinutes.map { ChargingHabits.Answer(plugInMinutes: $0, answeredAt: self.now()) }
+                self.chargingHabits = local
+            } else {
+                self.chargingHabits = try await self.client.saveChargingHabits(plugInMinutes: plugInMinutes)
+                self.chargingHabitsMessage = nil
+            }
+        }
+    }
+
+    func answerChargingQuestion(_ question: ChargingQuestion, choice: ChargingChoice) async {
+        guard !isDemo, !busy else { return }
+        await perform {
+            if let reply = try await self.client.answerChargingQuestion(id: question.id, choice: choice) { self.applySnapshot(reply) }
+        }
+        if errorMessage == nil { await refresh(); await refreshChargingHabits() }
+    }
+
     func saveToday(target: Int, departure: Date) async {
         guard !busy else { return }
         let value = TodayOverride(targetPercent: target, departure: departure)
@@ -1251,7 +1312,7 @@ final class AppStore: ObservableObject {
                 historySessions = []; historyWeek = nil; historyUpdatedAt = nil
                 historyNextCursor = nil; historyIsStale = true; historyMessage = nil
                 teslaHistory = nil; teslaHistoryIsStale = true; teslaHistoryMessage = nil
-                campaign = nil; campaignIsStale = true
+                campaign = nil; campaignIsStale = true; chargingHabits = nil; chargingHabitsMessage = nil
                 developerState = nil; developerStateIsStale = true; control = nil; registeredClients = nil
                 connections = nil; connectionsIsStale = true; profileName = nil
             }

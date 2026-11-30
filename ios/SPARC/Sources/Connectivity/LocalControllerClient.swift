@@ -56,12 +56,20 @@ protocol ControllerClient: Sendable {
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws
     /// Wake the selected Tesla, or save or forget its home. The Pi replies with its Tesla state, read next.
     func teslaAction(_ action: TeslaAction) async throws
+    /// Saves a home looked up from its address on this iPhone (`tesla_set_home` with a body).
+    func setTeslaHome(_ place: HomePlace) async throws
     /// Renames the SPARC box; an empty name goes back to "SPARC".
     func saveProfile(name: String) async throws
     /// Takes this phone off the Pi's list of phones. The phone then forgets the Pi itself.
     func forgetThisPhone() async throws
     /// Erases the owner's settings, car sign-ins and saved phones on the Pi and names it SPARC again. Wi-Fi, pairing and history stay.
     func resetController() async throws
+    /// When you usually plug in: your setup answer, what the Pi learned, and your latest plug-ins.
+    func fetchChargingHabits() async throws -> ChargingHabits
+    /// Saves the time you usually plug in (minutes after midnight, Chicago), or forgets it with nil.
+    func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits
+    /// Answers the Pi's question about the latest plug-in. Returns the charging state it replied with, if whole.
+    func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot?
 }
 
 /// Requests for the box's name, for disconnecting a phone and for resetting the Pi.
@@ -97,6 +105,9 @@ extension ControllerClient {
     func teslaAction(_ action: TeslaAction) async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box's software to wake your Tesla or save its home.")
     }
+    func setTeslaHome(_ place: HomePlace) async throws {
+        throw ControllerConnectionError.unavailable(HomeRequest.updateMessage)
+    }
     func saveProfile(name: String) async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box's software to rename it.")
     }
@@ -105,6 +116,15 @@ extension ControllerClient {
     }
     func resetController() async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box's software to reset it from your iPhone.")
+    }
+    func fetchChargingHabits() async throws -> ChargingHabits {
+        throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
+    }
+    func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits {
+        throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
+    }
+    func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot? {
+        throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
     }
     func setSmartPlugPower(on: Bool) async throws { throw ControllerConnectionError.unavailable("Update the controller to control a smart plug.") }
     func saveConnectionSettings(_ value: ConnectionSettingsUpdate) async throws {
@@ -240,12 +260,28 @@ actor LocalControllerClient: ControllerClient {
     }
     func refreshTesla() async throws { _ = try await exchange(operation: "tesla_refresh") }
     func teslaAction(_ action: TeslaAction) async throws { _ = try await exchange(operation: action.rawValue) }
+    func setTeslaHome(_ place: HomePlace) async throws {
+        _ = try await exchange(operation: TeslaAction.setHome.rawValue, body: place.body)
+    }
     func saveProfile(name: String) async throws {
         _ = try await exchange(operation: ControllerAccountRequest.saveProfile, body: ControllerAccountRequest.profileBody(name))
     }
     func forgetThisPhone() async throws { _ = try await exchange(operation: ControllerAccountRequest.forgetPhone) }
     func resetController() async throws {
         _ = try await exchange(operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
+    }
+    func fetchChargingHabits() async throws -> ChargingHabits {
+        let reply: ChargingHabitsReply = try decode(try await exchange(operation: ChargingHabitsRequest.get))
+        try reply.habits.validate(); return reply.habits
+    }
+    func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits {
+        let body = try ChargingHabits.body(plugInMinutes: plugInMinutes)
+        let reply: ChargingHabitsReply = try decode(try await exchange(operation: ChargingHabitsRequest.set, body: body))
+        try reply.habits.validate(); return reply.habits
+    }
+    func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot? {
+        Self.chargeState(in: try await exchange(operation: ChargingHabitsRequest.answer,
+                                                body: ChargingHabits.answerBody(id: id, choice: choice)))
     }
     func selectTeslaVehicle(_ vehicleId: String) async throws {
         _ = try await exchange(operation: "tesla_select_vehicle", body: ["vehicleId": .string(vehicleId)])
@@ -641,6 +677,11 @@ actor ControllerClientRouter: ControllerClient {
         if let controller = try bluetoothController() { _ = try await exchangeNearby(controller: controller, operation: action.rawValue, body: [:]) }
         else { try await lan.teslaAction(action) }
     }
+    func setTeslaHome(_ place: HomePlace) async throws {
+        if let controller = try bluetoothController() {
+            _ = try await exchangeNearby(controller: controller, operation: TeslaAction.setHome.rawValue, body: place.body)
+        } else { try await lan.setTeslaHome(place) }
+    }
     func saveProfile(name: String) async throws {
         if let controller = try bluetoothController() {
             _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.saveProfile, body: ControllerAccountRequest.profileBody(name))
@@ -654,6 +695,22 @@ actor ControllerClientRouter: ControllerClient {
         if let controller = try bluetoothController() {
             _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
         } else { try await lan.resetController() }
+    }
+    func fetchChargingHabits() async throws -> ChargingHabits {
+        guard let controller = try bluetoothController() else { return try await lan.fetchChargingHabits() }
+        let reply: ChargingHabitsReply = try decode(try await exchangeNearby(controller: controller, operation: ChargingHabitsRequest.get, body: [:]))
+        try reply.habits.validate(); return reply.habits
+    }
+    func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits {
+        guard let controller = try bluetoothController() else { return try await lan.saveChargingHabits(plugInMinutes: plugInMinutes) }
+        let body = try ChargingHabits.body(plugInMinutes: plugInMinutes)
+        let reply: ChargingHabitsReply = try decode(try await exchangeNearby(controller: controller, operation: ChargingHabitsRequest.set, body: body))
+        try reply.habits.validate(); return reply.habits
+    }
+    func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot? {
+        guard let controller = try bluetoothController() else { return try await lan.answerChargingQuestion(id: id, choice: choice) }
+        return LocalControllerClient.chargeState(in: try await exchangeNearby(controller: controller, operation: ChargingHabitsRequest.answer,
+                                                                              body: ChargingHabits.answerBody(id: id, choice: choice)))
     }
     func selectTeslaVehicle(_ vehicleId: String) async throws {
         if let controller = try bluetoothController() { _ = try await exchangeNearby(controller: controller, operation: "tesla_select_vehicle", body: ["vehicleId": .string(vehicleId)]) }
