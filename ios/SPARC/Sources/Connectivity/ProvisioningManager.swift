@@ -142,6 +142,8 @@ final class ControllerExchangeGate {
     /// Whether the controller being set up accepts a short pairing code. Without one, only its 64-character
     /// setup key works, and the Pi does not answer a request sealed with anything else.
     @Published private(set) var acceptsPairingCode = false
+    /// Goes up each time a pairing is saved, so a setup screen can tell a pairing it started from the box it opened with.
+    @Published private(set) var pairingsCompleted = 0
     /// Set by the owner before connecting another controller: true keeps the current one to switch back to,
     /// false replaces it. Back to true after each pairing.
     var keepsPreviousController = true
@@ -266,8 +268,8 @@ final class ControllerExchangeGate {
             self.connectionFailed(ControllerConnectionError.timeout)
         }
     }
-    /// `automatic`: the app is trying the default code by itself. It waits less, and a wrong code just shows the code
-    /// field, with no error about a code nobody typed.
+    /// `automatic`: the app is trying the default code by itself. A wrong code just shows the code field, with no
+    /// error about a code nobody typed.
     func pair(setupKey: String, automatic: Bool = false) async {
         guard stage == .needsKey, let info, !isWorking else { return }
         let entered = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -282,7 +284,7 @@ final class ControllerExchangeGate {
         let setupKey = ControllerPairingCode.setupKey(for: entered) ?? entered
         do {
             codec = try ControllerWireCodec(setupKey: setupKey, info: info, client: .current)
-            let reply = try await exchange(operation: "pair", timeout: automatic ? 8 : 15)
+            let reply = try await exchange(operation: "pair")
             guard generation == attempt else { return }
             guard reply.body?["deviceId"]?.string == info.deviceId else { throw ControllerConnectionError.invalidMessage }
             let host = reply.body?["host"]?.string ?? "sparc-\(info.deviceId.prefix(8)).local"
@@ -414,6 +416,7 @@ final class ControllerExchangeGate {
             others.insert(previous, at: 0)
         }
         try vault.save(paired); savedController = paired; pendingController = nil
+        pairingsCompleted += 1
         keepsPreviousController = true
         if others != otherControllers {
             // The new pairing is already saved; a failure here only loses the list to switch back to.

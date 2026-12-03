@@ -295,6 +295,7 @@ final class ControllerProtocolTests: XCTestCase {
         let manager = ProvisioningManager(vault: storage, pairController: { _, _ in other })
         await manager.pairOnLAN(host: "192.168.1.50", setupKey: other.setupKey)
         XCTAssertEqual(manager.savedController, other)
+        XCTAssertEqual(manager.pairingsCompleted, 1, "a setup screen tells its own pairing from the box it opened with")
         // The new box goes to someone else: the kept one takes over, and the given-away box is gone from this iPhone.
         XCTAssertEqual(manager.forgetForNewOwner(), original)
         XCTAssertEqual(manager.savedController, original)
@@ -316,6 +317,7 @@ final class ControllerProtocolTests: XCTestCase {
         await manager.pairOnLAN(host: "192.168.1.44", setupKey: original.setupKey)
         XCTAssertEqual(manager.savedController, original)
         XCTAssertEqual(manager.otherControllers, [])
+        XCTAssertEqual(manager.pairingsCompleted, 1, "pairing the box already in use again still finishes a new-box setup")
     }
 
     @MainActor

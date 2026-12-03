@@ -88,6 +88,10 @@ enum ControllerAccountRequest {
 
 /// A box from before the new-owner reset refuses its confirmation as if it were missing; say what to do instead.
 enum NewOwnerReset {
+    /// The box was reset for a new owner and refuses this iPhone until it pairs again (the Pi's own words).
+    static func isRefusal(_ error: Error) -> Bool {
+        error.localizedDescription.contains("was reset for a new owner")
+    }
     static func explain(_ error: Error) -> Error {
         error.localizedDescription.contains("Confirm the reset")
             ? ControllerConnectionError.unavailable(ControllerAccountRequest.newOwnerUpdate) : error

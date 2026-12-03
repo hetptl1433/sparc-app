@@ -41,6 +41,9 @@ final class AppStore: ObservableObject {
     /// The profile request on its way, so only its button shows progress.
     @Published private(set) var pendingAccountAction: AccountAction?
     enum AccountAction: Sendable { case saveName, disconnect, reset, newOwner }
+    /// The box in use said it was reset for a new owner (from another phone) and no longer knows this iPhone.
+    /// The app then forgets it, like the phone that reset it.
+    @Published private(set) var boxGivenAway: String?
     @Published private(set) var connections: ControllerConnections?
     @Published private(set) var connectionsIsStale = true
     @Published private(set) var teslaAuthorizationInProgress = false
@@ -609,6 +612,7 @@ final class AppStore: ObservableObject {
         } catch {
             guard revision == currentRevision, controllerID() == owner, !isDemo, !busy else { return false }
             guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return false }
+            noteNewOwnerRefusal(error)
             if owner != nil, failingSince == nil { failingSince = now() }
             markDisconnected()
             if connectionMessage != error.localizedDescription { connectionMessage = error.localizedDescription }
@@ -1325,6 +1329,8 @@ final class AppStore: ObservableObject {
     /// saved one, so nothing from one box is shown as the other's.
     func clearControllerState() {
         defaults.removeObject(forKey: historyCacheKey)
+        defaults.removeObject(forKey: combinedSavingsCacheKey)
+        combinedSavings = nil; combinedSavingsIsStale = true; lastCombinedSavingsAttempt = nil
         invalidateCacheWrites()
         revision += 1; controllerName = nil; isReconnecting = false; userRefreshGeneration &+= 1
         controllerReachable = false; failingSince = nil; lastSettingsRead = nil
@@ -1401,17 +1407,37 @@ final class AppStore: ObservableObject {
     @discardableResult
     func resetForNewOwner() async -> Bool {
         guard !isDemo else { errorMessage = "Connect to your SPARC box to reset it."; return false }
-        guard !busy, pendingAccountAction == nil else { return false }
+        // A change already on its way is waited for below, not a reason to drop the owner's confirmed reset.
+        guard pendingAccountAction == nil else { return false }
         pendingAccountAction = .newOwner
         defer { pendingAccountAction = nil }
-        // A refresh still reading the box would put this iPhone back on its list after the reset: let it end first.
-        // From the moment none is running, the reset holds `busy`, so no new one starts.
-        while let refreshTask { _ = await refreshTask.value }
-        await perform { try await self.client.resetControllerForNewOwner() }
-        guard errorMessage == nil else { return false }
-        forgetLocalLinks()
-        defaults.removeObject(forKey: historyCacheKey)
+        // Whatever is still talking to the box (a refresh, a Tesla step) ends first. From the moment nothing is,
+        // the reset holds `busy`, so nothing new starts.
+        while refreshTask != nil || busy {
+            if let refreshTask { _ = await refreshTask.value } else { await waitUntilIdle() }
+        }
+        let ran = await perform { try await self.client.resetControllerForNewOwner() }
+        guard ran, errorMessage == nil else {
+            if !ran { errorMessage = "SPARC is busy. Try again in a moment." }
+            return false
+        }
+        if let id = controllerID() { forgetGivenAwayBox(id) }
         return true
+    }
+
+    /// This iPhone's own links to a box that went to a new owner: its Calendar link, the car it showed and what it
+    /// kept of the box's history and savings. Nothing of the last owner shows if the box is set up here again.
+    func forgetGivenAwayBox(_ deviceID: String) {
+        if controllerID() == deviceID { forgetLocalLinks() }
+        for prefix in ["sparc.carProfile.v1.", "sparc.teslaKeyConfirmed.v1.", "sparc.controller.history.v1.", "sparc.combinedSavings.v1."] {
+            defaults.removeObject(forKey: prefix + deviceID)
+        }
+        if boxGivenAway == deviceID { boxGivenAway = nil }
+    }
+
+    private func noteNewOwnerRefusal(_ error: Error) {
+        guard !isDemo, NewOwnerReset.isRefusal(error), let id = controllerID(), boxGivenAway != id else { return }
+        boxGivenAway = id
     }
 
     /// After a reset, this phone's own links to the old setup go too: its Calendar link and the car it showed.
@@ -1557,8 +1583,10 @@ final class AppStore: ObservableObject {
         if connectionMessage != nil { connectionMessage = nil }
         await persistControllerData(force: busy || configurationChanged)
     }
-    private func perform(_ operation: () async throws -> Void) async {
-        guard !busy else { return }
+    /// Runs one change on the Pi; false when another was already running, so nothing was sent.
+    @discardableResult
+    private func perform(_ operation: () async throws -> Void) async -> Bool {
+        guard !busy else { return false }
         busy = true; revision += 1; errorMessage = nil
         #if DEBUG
         let started = SPARCTiming.now
@@ -1574,7 +1602,8 @@ final class AppStore: ObservableObject {
         do { try await operation() }
         // A screen closing mid-request cancels its task; that is not a failure to show the owner.
         catch where isCancellation(error) { }
-        catch { errorMessage = error.localizedDescription }
+        catch { errorMessage = error.localizedDescription; noteNewOwnerRefusal(error) }
+        return true
     }
     private func applyDemoGoal() {
         guard isDemo else { return }

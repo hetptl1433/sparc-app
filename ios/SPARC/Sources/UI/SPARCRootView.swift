@@ -29,6 +29,16 @@ struct SPARCRootView: View {
         .onChange(of: provisioning.savedController == nil) { _, removed in
             if removed && onboardingDone { OnboardingState.reset() }
         }
+        // Another phone reset the box for a new owner: this iPhone forgets it too. A kept box takes over, or setup
+        // starts again.
+        .onChange(of: store.boxGivenAway) { _, id in
+            guard let id else { return }
+            store.forgetGivenAwayBox(id)
+            guard provisioning.savedController?.deviceID == id else { return }
+            let now = provisioning.forgetForNewOwner()
+            store.clearControllerState()
+            if now != nil { Task { await provisioning.reconnectSavedController(); await store.refresh() } }
+        }
     }
 
     private var mainBody: some View {

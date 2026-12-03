@@ -72,8 +72,8 @@ struct OnboardingView: View {
     }
 
     @State private var step: Step
-    /// The box in use when a new-box setup opened. It stays saved, to switch back to.
-    @State private var startingBoxID: String?
+    /// Pairings saved before a new-box setup opened; one saved after that is this setup's box.
+    @State private var startingPairings = 0
     @State private var startingBoxRead = false
     @State private var code = ""
     @State private var searching = false
@@ -152,6 +152,7 @@ struct OnboardingView: View {
         // Bluetooth off or not allowed ends the search at once, with the reason and a way to fix it.
         .onChange(of: manager.errorMessage) { _, message in if step == .find, message != nil { searching = false } }
         .onChange(of: manager.savedController?.deviceID) { _, _ in pairingAdvanced() }
+        .onChange(of: manager.pairingsCompleted) { _, _ in pairingAdvanced() }
         .onChange(of: store.activeConnectionMode) { _, _ in teslaAdvanced() }
         .onChange(of: store.teslaKeyApproved) { _, _ in Task { await finishTeslaIfApproved() } }
         .onChange(of: scenePhase) { _, phase in
@@ -282,7 +283,7 @@ struct OnboardingView: View {
                 icon("number", size: 44)
                 title("Enter the pairing code").padding(.top, 24)
                 subtitle(manager.acceptsPairingCode
-                         ? "This box has its own code. You'll find it on its screen or on its label."
+                         ? "You'll find your SPARC box's code on its screen or on its label."
                          : "Enter the 64-character setup key that came with your SPARC box.")
                 TextField("Pairing code", text: $code)
                     .keyboardType(.numberPad).textContentType(.oneTimeCode)
@@ -832,16 +833,18 @@ struct OnboardingView: View {
     // MARK: Flow
 
     private var needsCode: Bool { manager.stage == .needsKey && !manager.isWorking }
-    /// The box this setup is for is paired. In a new-box setup that is a box other than the one in use.
+    /// The box this setup is for is paired. In a new-box setup, that is a pairing made since it opened.
     private var boxPaired: Bool {
-        guard let saved = manager.savedController else { return false }
-        return !newBox || saved.deviceID != startingBoxID
+        manager.savedController != nil && (!newBox || manager.pairingsCompleted > startingPairings)
     }
-    /// Boxes nearby to choose from. A new-box setup leaves out the boxes this iPhone already has.
+    /// Boxes nearby to choose from. A new-box setup leaves out the boxes this iPhone already has, known by their
+    /// Bluetooth link or, for one paired over the home network, by the name it advertises (SPARC-XXXX).
     private var candidates: [DiscoveredController] {
         guard newBox else { return manager.devices }
-        let known = Set(([manager.savedController] + manager.otherControllers).compactMap { $0?.bluetoothPeripheralID?.uppercased() })
-        return manager.devices.filter { !known.contains($0.id.uuidString.uppercased()) }
+        let saved = [manager.savedController].compactMap { $0 } + manager.otherControllers
+        let links = Set(saved.compactMap { $0.bluetoothPeripheralID?.uppercased() })
+        let names = Set(saved.map { $0.bluetoothName.uppercased() })
+        return manager.devices.filter { !links.contains($0.id.uuidString.uppercased()) && !names.contains($0.name.uppercased()) }
     }
     private var pairingBusy: Bool { manager.stage == .connecting || manager.isWorking || (manager.stage == .needsKey && manager.isWorking) }
     private var bluetoothBlocked: Bool { manager.errorMessage?.contains("Bluetooth") == true }
@@ -855,7 +858,7 @@ struct OnboardingView: View {
         if newBox {
             guard !startingBoxRead else { return }
             startingBoxRead = true
-            startingBoxID = manager.savedController?.deviceID
+            startingPairings = manager.pairingsCompleted
             // The box in use stays saved, to switch back to.
             manager.keepsPreviousController = true
             return

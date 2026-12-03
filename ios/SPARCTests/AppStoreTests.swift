@@ -74,6 +74,7 @@ private actor MockControllerClient: ControllerClient {
         if failedOperations.contains("snapshotDisconnected") { throw ControllerConnectionError.disconnected }
         if failedOperations.contains("snapshotInvalid") { throw ControllerConnectionError.invalidMessage }
         if failedOperations.contains("snapshot") { throw MockFailure.unavailable }
+        if failedOperations.contains("givenAway") { throw ControllerConnectionError.unavailable("This SPARC box was reset for a new owner. Pair with it again to use it.") }
         return snapshot
     }
     private(set) var settingsReads = 0
@@ -82,6 +83,7 @@ private actor MockControllerClient: ControllerClient {
     func fetchSettings() async throws -> ControllerSettings {
         settingsReads += 1
         if failedOperations.contains("settings") { throw MockFailure.unavailable }
+        if failedOperations.contains("givenAway") { throw ControllerConnectionError.unavailable("This SPARC box was reset for a new owner. Pair with it again to use it.") }
         return settings
     }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
@@ -2051,8 +2053,14 @@ final class BoxProfileTests: XCTestCase {
         await store.refresh()
         store.chooseCarProfile("virtual")
         let reads = await client.settingsReads
+        for key in ["sparc.teslaKeyConfirmed.v1.pi", "sparc.controller.history.v1.pi", "sparc.combinedSavings.v1.pi"] {
+            defaults.set(Data("old owner".utf8), forKey: key)
+        }
         let ok = await store.resetForNewOwner()
         XCTAssertTrue(ok)
+        for key in ["sparc.teslaKeyConfirmed.v1.pi", "sparc.controller.history.v1.pi", "sparc.combinedSavings.v1.pi"] {
+            XCTAssertNil(defaults.object(forKey: key), "Nothing of the last owner's box stays on this iPhone: \(key)")
+        }
         let newOwner = await client.newOwnerResets, plain = await client.resets
         XCTAssertEqual(newOwner, 1)
         XCTAssertEqual(plain, 0, "A new-owner reset is not the everyday reset")
@@ -2061,6 +2069,50 @@ final class BoxProfileTests: XCTestCase {
         XCTAssertNil(defaults.string(forKey: "sparc.carProfile.v1.pi"))
         XCTAssertNil(store.pendingAccountAction)
         XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testANewOwnerResetWaitsForAChangeOnItsWayInsteadOfSkippingIt() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let client = MockControllerClient()
+        let store = AppStore(defaults: defaults, client: client, arguments: [], controllerID: { "pi" })
+        await store.refresh()
+        let checkpoint = ReadCheckpoint()
+        await client.pauseNextCommand(at: checkpoint)
+        let mutation = Task { await store.chargeNow() }
+        await checkpoint.waitUntilEntered()
+        XCTAssertTrue(store.busy)
+        let reset = Task { await store.resetForNewOwner() }
+        for _ in 0..<20 { await Task.yield() }
+        let early = await client.newOwnerResets
+        XCTAssertEqual(early, 0, "Nothing is sent while the other change is on its way")
+        await checkpoint.release()
+        await mutation.value
+        let ok = await reset.value
+        XCTAssertTrue(ok, "The reset runs once the box is free, rather than reporting success without being sent")
+        let sent = await client.newOwnerResets
+        XCTAssertEqual(sent, 1)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testAPhoneLeftOnABoxResetForANewOwnerLetsItGo() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let keys = ["sparc.carProfile.v1.pi", "sparc.teslaKeyConfirmed.v1.pi", "sparc.controller.history.v1.pi", "sparc.combinedSavings.v1.pi"]
+        let client = MockControllerClient(settings: ControllerSettings(weekly: .default, today: nil), failedOperations: ["givenAway"])
+        let store = AppStore(defaults: defaults, client: client, arguments: [], controllerID: { "pi" })
+        for key in keys { defaults.set(Data("old owner".utf8), forKey: key) }
+        await store.refresh()
+        XCTAssertEqual(store.boxGivenAway, "pi", "Another phone gave the box away: this iPhone learns it from the box's refusal")
+        store.forgetGivenAwayBox("pi")
+        XCTAssertNil(store.boxGivenAway)
+        for key in keys { XCTAssertNil(defaults.object(forKey: key), key) }
+        // An everyday failure is not a box given away.
+        let other = AppStore(defaults: defaults, client: MockControllerClient(failedOperations: ["snapshot", "settings"]), arguments: [], controllerID: { "pi" })
+        await other.refresh()
+        XCTAssertNil(other.boxGivenAway)
     }
 
     @MainActor
