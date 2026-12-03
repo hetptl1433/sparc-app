@@ -113,9 +113,8 @@ struct ControllerWireResponse: Codable, Sendable {
 /// App-test controllers that advertise "pairing-code" accept a short shared code
 /// instead of the private key. Anyone who knows the code can pair.
 enum ControllerPairingCode {
-    #if DEBUG
+    /// SPARC boxes come with this code. The app tries it by itself before asking for one.
     static let `default` = "0000"
-    #endif
     /// Shown when a short code is entered for a controller that doesn't offer one.
     static let notOffered = "This controller has no pairing code. Enter its 64-character setup key instead."
     /// Matches the controller's pairing_code_key, giving a key ControllerWireCodec accepts.

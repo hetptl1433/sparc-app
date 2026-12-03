@@ -787,6 +787,7 @@ struct SettingsView: View {
     @AppStorage(SavingsComparison.storageKey) private var savingsComparison: SavingsComparison = .fixedPlan
     @EnvironmentObject private var provisioning: ProvisioningManager
     @Environment(\.sparcToast) private var toast
+    @State private var showNewBox = false
 
     var body: some View {
         InsightsSettingsPage(bottomInset: 40) {
@@ -796,6 +797,7 @@ struct SettingsView: View {
             vehicleCard.padding(.top, 12)
             sectionLabel("Connection")
             connectionRow
+            setupCheckRow.padding(.top, 10)
             sectionLabel("Your car")
             chargingConnectionsCard
             sectionLabel("Charging")
@@ -807,6 +809,7 @@ struct SettingsView: View {
             footer.padding(.top, 28)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .newBoxSetup(isPresented: $showNewBox, store: store, manager: provisioning)
     }
 
     // MARK: Pieces
@@ -944,7 +947,7 @@ struct SettingsView: View {
     @ViewBuilder private var connectionRow: some View {
         switch link {
         case .notPaired:
-            NavigationLink { ControllerSetupView() } label: {
+            Button { showNewBox = true } label: {
                 connectionLabel(title: "Connect your SPARC box",
                                 subtitle: "Set it up in about a minute",
                                 subtitleColor: SPARCTheme.muted, dot: nil, bluetooth: true)
@@ -1065,10 +1068,14 @@ struct SettingsView: View {
         return "No charges yet"
     }
 
-    /// Test hardware stays out of an owner's way: the plug shows once one is set up, the
-    /// demo car while it is the chosen car, and both with developer settings shown.
+    /// The smart plug is offered as soon as a controller answers, so an owner can add one. The demo car
+    /// stays out of the way unless it is the chosen car or developer settings are shown.
     private var showsSmartPlug: Bool {
-        showsDeveloper || store.isDemo || !(store.connections?.smartPlug.address ?? "").isEmpty
+        showsDeveloper || store.isDemo || store.connections != nil
+    }
+    private var smartPlugSubtitle: String {
+        let address = store.connections?.smartPlug.address ?? ""
+        return address.isEmpty ? "Not set up · Shelly Plug US Gen4" : address
     }
     private var showsVirtualCar: Bool {
         showsDeveloper || store.isDemo || store.selectedCarProfile == "virtual"
@@ -1088,7 +1095,7 @@ struct SettingsView: View {
             if showsSmartPlug {
                 divider
                 NavigationLink { SmartPlugSettingsView() } label: {
-                    menuRow(symbol: "powerplug", title: "Smart Plug", subtitle: store.connections?.smartPlug.address ?? "Shelly Plug US Gen4")
+                    menuRow(symbol: "powerplug", title: "Smart Plug", subtitle: smartPlugSubtitle)
                 }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("settings.smartPlug")
             }
             if store.connections != nil, store.connectionsIsStale {
@@ -1172,6 +1179,16 @@ struct SettingsView: View {
     }
 
     private var divider: some View { Rectangle().fill(Color(white: 0.11)).frame(height: 1) }
+
+    /// Check my setup: the box, Tesla and the smart plug at a glance, for an owner setting SPARC up alone.
+    private var setupCheckRow: some View {
+        NavigationLink { SetupCheckView() } label: {
+            menuRow(symbol: "checklist", title: "Check my setup", subtitle: "SPARC box, Tesla and smart plug")
+        }
+        .buttonStyle(SPARCPressStyle())
+        .sparcSurface(radius: 22)
+        .accessibilityIdentifier("settings.setupCheck")
+    }
 
     private func menuRow(symbol: String, title: String, subtitle: String, trailing: String = "chevron.right") -> some View {
         HStack(spacing: 14) {
@@ -1340,7 +1357,7 @@ private struct VirtualCarSettingsView: View {
     }
 }
 
-private struct SmartPlugSettingsView: View {
+struct SmartPlugSettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var address = ""
     @State private var password = ""
@@ -1350,6 +1367,11 @@ private struct SmartPlugSettingsView: View {
     @State private var edited = false
     @State private var newerData = false
     @State private var saving = false
+    /// What the last Find plugs saw; nil until the owner looks.
+    @State private var found: [FoundSmartPlug]?
+    /// A found plug that has a password: the owner types it, then saves.
+    @State private var needsPassword = false
+    @FocusState private var passwordFocused: Bool
     var body: some View {
         InsightsSettingsPage(bottomInset: 40) {
             HStack(spacing: 0) {
@@ -1362,13 +1384,19 @@ private struct SmartPlugSettingsView: View {
                 Spacer(minLength: 0)
             }
             ConnectionSetupContext()
+            findCard
             VStack(alignment: .leading, spacing: 18) {
                 TextField("Local IP address or .local name", text: Binding(get: { address }, set: { address = $0; edited = true }))
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .accessibilityIdentifier("smartPlug.address")
                 SecureField("Local plug password (if enabled)", text: $password)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+                    .focused($passwordFocused)
                     .accessibilityIdentifier("smartPlug.password")
+                if needsPassword {
+                    Text("This plug has a password. Enter it, then tap Save and check plug.")
+                        .foregroundStyle(SPARCTheme.warning).fixedSize(horizontal: false, vertical: true)
+                }
                 Picker("Vehicle data", selection: Binding(get: { vehicleSource }, set: { vehicleSource = $0; edited = true })) {
                     ForEach(VehicleDataSource.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented).accessibilityIdentifier("smartPlug.vehicleSource")
@@ -1383,18 +1411,7 @@ private struct SmartPlugSettingsView: View {
                     Button("Reload current plug settings") { load() }.foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
                 }
                 SPARCActionButton(title: "Save and check plug", symbol: "powerplug", kind: .primary, height: 52, busy: store.busy) {
-                    guard let settings = store.connections else { return }
-                    let update = ConnectionSettingsUpdate(mode: .smartPlug,
-                        smartPlug: .init(address: address.trimmingCharacters(in: .whitespacesAndNewlines), vehicleSource: vehicleSource), expectedRevision: settings.revision)
-                    saving = true
-                    let checkPassword = password.isEmpty ? nil : password
-                    password = ""
-                    Task {
-                        await store.saveConnectionSettings(update)
-                        if store.errorMessage == nil { await store.checkSmartPlug(password: checkPassword) }
-                        saving = false
-                        if store.errorMessage == nil { load() }
-                    }
+                    saveAndCheck()
                 }.accessibilityIdentifier("smartPlug.connect")
             }.sparcFont(14).padding(16).sparcSurface(radius: 22).padding(.top, 16)
                 .disabled(store.busy || store.connectionsIsStale)
@@ -1448,6 +1465,80 @@ private struct SmartPlugSettingsView: View {
         }
         .task { await store.refresh() }
     }
+    /// Find plugs: the SPARC box looks on its own Wi-Fi, and the owner taps one to pair it.
+    private var findCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Put the plug on the same Wi-Fi as your SPARC box in the Shelly app. Then SPARC can find it.")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            SPARCActionButton(title: store.findingPlugs ? "Looking for plugs…" : "Find plugs", symbol: "magnifyingglass",
+                              kind: .tinted, height: 48, busy: store.findingPlugs) {
+                Task { if let plugs = await store.findSmartPlugs() { found = plugs } }
+            }
+            .disabled(store.findingPlugs || store.busy || store.connectionsIsStale)
+            .accessibilityIdentifier("smartPlug.find")
+            if let found {
+                if found.isEmpty {
+                    Text("No plugs found on your SPARC box's Wi-Fi. Check the plug is on and on that Wi-Fi, then try again, or type its IP address below.")
+                        .sparcFont(13).foregroundStyle(SPARCTheme.warning).fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(found) { plug in foundRow(plug) }
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading).sparcSurface(radius: 22).padding(.top, 16)
+    }
+
+    private func foundRow(_ plug: FoundSmartPlug) -> some View {
+        let current = store.connections?.smartPlug.address == plug.address && store.connections?.smartPlug.verified == true
+        return HStack(spacing: 12) {
+            Image(systemName: "powerplug").foregroundStyle(plug.supported ? SPARCTheme.spark : SPARCTheme.muted)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(plug.title).sparcFont(15, weight: .semibold)
+                Text(plug.supported ? plug.address : "\(plug.address) · SPARC works with the Shelly Plug US Gen4")
+                    .sparcFont(12.5).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if plug.supported {
+                Button { pair(plug) } label: {
+                    Text(current ? "Paired" : "Pair").sparcFont(14, weight: .bold)
+                        .foregroundStyle(current ? SPARCTheme.spark : SPARCTheme.onSpark)
+                        .padding(.horizontal, 16).frame(minHeight: 38)
+                        .background(current ? SPARCTheme.spark.opacity(0.14) : SPARCTheme.spark, in: Capsule())
+                }
+                .buttonStyle(SPARCPressStyle())
+                .disabled(current || store.busy)
+                .accessibilityLabel(current ? "\(plug.title) is paired" : "Pair \(plug.title)")
+                .accessibilityIdentifier("smartPlug.pair.\(plug.deviceId)")
+            }
+        }
+    }
+
+    /// Fills in the found plug and saves it, unless it has a password the owner must type first.
+    private func pair(_ plug: FoundSmartPlug) {
+        address = plug.address; edited = true
+        if plug.authRequired && password.isEmpty {
+            needsPassword = true; passwordFocused = true
+            return
+        }
+        saveAndCheck()
+    }
+
+    private func saveAndCheck() {
+        guard let settings = store.connections else { return }
+        let update = ConnectionSettingsUpdate(mode: .smartPlug,
+            smartPlug: .init(address: address.trimmingCharacters(in: .whitespacesAndNewlines), vehicleSource: vehicleSource), expectedRevision: settings.revision)
+        saving = true
+        let checkPassword = password.isEmpty ? nil : password
+        password = ""
+        Task {
+            await store.saveConnectionSettings(update)
+            if store.errorMessage == nil { await store.checkSmartPlug(password: checkPassword) }
+            saving = false
+            if store.errorMessage == nil { load() }
+        }
+        needsPassword = false
+    }
+
     private func load() {
         guard let plug = store.connections?.smartPlug else { return }
         address = plug.address ?? ""; vehicleSource = plug.vehicleSource
@@ -1500,6 +1591,7 @@ private struct ProfileSettingsView: View {
     @State private var loaded = false
     @State private var confirmDisconnect = false
     @State private var confirmReset = false
+    @State private var confirmNewOwner = false
     @State private var showSetup = false
     @State private var actionError: String?
     @FocusState private var nameFocused: Bool
@@ -1558,6 +1650,22 @@ private struct ProfileSettingsView: View {
                 footnote(store.isControllerConnected
                          ? "Wi-Fi, pairing and charging history stay. You can also reset from the box's own screen: Settings, then its name."
                          : "Connect to your SPARC box to reset it. You can also reset from the box's own screen: Settings, then its name.")
+
+                Button { actionError = nil; confirmNewOwner = true } label: {
+                    row(symbol: "shippingbox", title: "Reset for a new owner",
+                        subtitle: "Erase everything before you give it away", busy: store.pendingAccountAction == .newOwner)
+                }
+                .buttonStyle(SPARCPressStyle())
+                .padding(.top, 12)
+                .disabled(store.busy || store.pendingAccountAction != nil || !store.isControllerConnected)
+                .accessibilityIdentifier("profile.resetNewOwner")
+                .confirmationDialog("Reset for a new owner?", isPresented: $confirmNewOwner, titleVisibility: .visible) {
+                    Button("Erase everything", role: .destructive) { Task { await resetForNewOwner() } }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This erases everything on \(store.boxName): schedules and the routine, the smart plug, every Tesla sign-in, charging history and every paired phone, this iPhone too. Wi-Fi and the pairing code stay, so the next owner sets it up in the SPARC app like a new box.")
+                }
+                footnote("For giving your box to someone else. This iPhone forgets it afterwards.")
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -1645,6 +1753,23 @@ private struct ProfileSettingsView: View {
         provisioning.forget()
         if provisioning.savedController == nil { showSetup = true }
         else { actionError = provisioning.errorMessage ?? store.errorMessage ?? "Couldn't disconnect this iPhone. Try again." }
+    }
+
+    /// The box no longer knows this iPhone, so this iPhone forgets it: another saved box takes over, or with none,
+    /// SPARC starts over at Welcome like a new install.
+    private func resetForNewOwner() async {
+        let gone = provisioning.savedController
+        guard await store.resetForNewOwner() else { return }
+        let now = provisioning.forgetForNewOwner()
+        store.clearControllerState()
+        if let now, now.deviceID != gone?.deviceID {
+            toast("\(gone?.bluetoothName ?? "Your box") is ready for its new owner. Now using \(now.bluetoothName)")
+            Task { await provisioning.reconnectSavedController(); await store.refresh() }
+        } else if now == nil {
+            OnboardingState.startOver()
+        } else {
+            actionError = provisioning.errorMessage ?? "Your box was reset, but this iPhone couldn't forget it. Forget it under Connection."
+        }
     }
 
     private func reset() async {

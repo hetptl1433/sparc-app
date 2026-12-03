@@ -146,6 +146,13 @@ private actor MockControllerClient: ControllerClient {
         phoneForgets += 1
         if failedOperations.contains("forget") { throw ControllerConnectionError.timeout }
     }
+    private(set) var newOwnerResets = 0
+    func resetControllerForNewOwner() async throws {
+        if failedOperations.contains("new-owner") { throw MockFailure.unavailable }
+        newOwnerResets += 1
+        settings = ControllerSettings(weekly: .default, today: nil)
+        settings.profile = ControllerProfile(name: "SPARC")
+    }
     func resetController() async throws {
         if failedOperations.contains("reset") { throw MockFailure.unavailable }
         resets += 1
@@ -2031,6 +2038,44 @@ final class BoxProfileTests: XCTestCase {
         XCTAssertEqual(store.control?.sequence, 8, "The reset continues the Pi's change count, so every phone applies it")
         XCTAssertNil(defaults.string(forKey: "sparc.carProfile.v1.pi"))
         XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testResettingForANewOwnerSendsItsOwnConfirmationAndReadsNothingAfter() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        var settings = ControllerSettings(weekly: .default, today: nil)
+        settings.profile = ControllerProfile(name: "Garage")
+        let client = MockControllerClient(settings: settings)
+        let store = AppStore(defaults: defaults, client: client, arguments: [], controllerID: { "pi" })
+        await store.refresh()
+        store.chooseCarProfile("virtual")
+        let reads = await client.settingsReads
+        let ok = await store.resetForNewOwner()
+        XCTAssertTrue(ok)
+        let newOwner = await client.newOwnerResets, plain = await client.resets
+        XCTAssertEqual(newOwner, 1)
+        XCTAssertEqual(plain, 0, "A new-owner reset is not the everyday reset")
+        let readsAfter = await client.settingsReads
+        XCTAssertEqual(readsAfter, reads, "Any read would put this iPhone back on the box's list of phones")
+        XCTAssertNil(defaults.string(forKey: "sparc.carProfile.v1.pi"))
+        XCTAssertNil(store.pendingAccountAction)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testANewOwnerResetThePiRefusesChangesNothingHere() async {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let client = MockControllerClient(settings: ControllerSettings(weekly: .default, today: nil), failedOperations: ["new-owner"])
+        let store = AppStore(defaults: defaults, client: client, arguments: [], controllerID: { "pi" })
+        await store.refresh()
+        store.chooseCarProfile("virtual")
+        let ok = await store.resetForNewOwner()
+        XCTAssertFalse(ok)
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertNotNil(defaults.string(forKey: "sparc.carProfile.v1.pi"), "Nothing here changes when the box says no")
+        XCTAssertNil(store.pendingAccountAction)
     }
 
     @MainActor

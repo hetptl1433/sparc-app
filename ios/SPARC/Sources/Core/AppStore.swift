@@ -40,7 +40,7 @@ final class AppStore: ObservableObject {
     var hasPairedController: Bool { !isDemo && controllerID() != nil }
     /// The profile request on its way, so only its button shows progress.
     @Published private(set) var pendingAccountAction: AccountAction?
-    enum AccountAction: Sendable { case saveName, disconnect, reset }
+    enum AccountAction: Sendable { case saveName, disconnect, reset, newOwner }
     @Published private(set) var connections: ControllerConnections?
     @Published private(set) var connectionsIsStale = true
     @Published private(set) var teslaAuthorizationInProgress = false
@@ -793,6 +793,23 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// True while the SPARC box looks for plugs on its Wi-Fi.
+    @Published private(set) var findingPlugs = false
+
+    /// Shelly plugs the SPARC box can see on its Wi-Fi; nil when it couldn't look (the reason is in errorMessage).
+    /// Read-only: it doesn't touch saved settings, so it never takes the busy flag.
+    func findSmartPlugs() async -> [FoundSmartPlug]? {
+        guard !isDemo, !findingPlugs else { return nil }
+        guard !connectionsIsStale, connections != nil else {
+            errorMessage = "Connect to your SPARC box before looking for plugs."; return nil
+        }
+        findingPlugs = true
+        defer { findingPlugs = false }
+        errorMessage = nil
+        do { return try await client.findSmartPlugs() }
+        catch { errorMessage = error.localizedDescription; return nil }
+    }
+
     func setSmartPlugPower(on: Bool) async {
         guard !isDemo, !busy, !connectionsIsStale, connections?.smartPlug.verified == true else {
             errorMessage = "Connect to the Pi and verify the Shelly plug first."; return
@@ -1375,6 +1392,25 @@ final class AppStore: ObservableObject {
         profileName = nil
         forgetLocalLinks()
         await refresh()
+        return true
+    }
+
+    /// Readies the SPARC box for someone else: it also erases charging history and every phone, this one included.
+    /// Returns whether the Pi confirmed it. Nothing is read from the box afterwards, because any request would put this
+    /// iPhone back on its list: the caller forgets the box next.
+    @discardableResult
+    func resetForNewOwner() async -> Bool {
+        guard !isDemo else { errorMessage = "Connect to your SPARC box to reset it."; return false }
+        guard !busy, pendingAccountAction == nil else { return false }
+        pendingAccountAction = .newOwner
+        defer { pendingAccountAction = nil }
+        // A refresh still reading the box would put this iPhone back on its list after the reset: let it end first.
+        // From the moment none is running, the reset holds `busy`, so no new one starts.
+        while let refreshTask { _ = await refreshTask.value }
+        await perform { try await self.client.resetControllerForNewOwner() }
+        guard errorMessage == nil else { return false }
+        forgetLocalLinks()
+        defaults.removeObject(forKey: historyCacheKey)
         return true
     }
 

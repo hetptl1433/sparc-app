@@ -522,6 +522,14 @@ final class SPARCFlowTests: XCTestCase {
         waitForPage("Settings")
         reveal(connect)
         connect.tap()
+        // Setting up a box from Settings is the first launch's guided setup, from "plug in", with a way out.
+        let plugged = app.buttons["onboarding.pluggedIn"]
+        XCTAssertTrue(plugged.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["onboarding.close"].exists)
+        XCTAssertTrue(app.staticTexts["Plug in your new SPARC box"].exists)
+        plugged.tap()
+        XCTAssertTrue(app.buttons["onboarding.search"].waitForExistence(timeout: 20))
+        app.buttons["Other ways to connect"].tap()
         waitForPage("Meet your home controller.")
         let host = app.textFields["setup.host"]
         reveal(host)
@@ -535,6 +543,26 @@ final class SPARCFlowTests: XCTestCase {
         screenshot("controller-setup-entry")
         XCTAssertFalse(app.staticTexts["You're connected."].exists)
         XCTAssertFalse(app.buttons["setup.finish"].exists)
+        // Leaving setup goes back to Settings, with nothing paired.
+        app.buttons["Done"].tap()
+        let close = app.buttons["onboarding.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+    }
+
+    func testSetupOffersAnOptionalSmartPlugAfterTheRoutine() {
+        app.launchArguments = ["--uitesting", "--onboarding", "--onboarding-step", "routine"]
+        app.launch()
+        let skip = app.buttons["Skip for now"]
+        XCTAssertTrue(skip.waitForExistence(timeout: 8))
+        skip.tap()
+        let find = app.buttons["onboarding.findPlugs"]
+        XCTAssertTrue(find.waitForExistence(timeout: 5), "The routine is followed by the optional smart plug")
+        XCTAssertTrue(app.staticTexts["Add a smart plug?"].exists)
+        screenshot("onboarding-plug")
+        app.buttons["onboarding.skipPlug"].tap()
+        XCTAssertTrue(app.buttons["onboarding.finish"].waitForExistence(timeout: 5), "Skipping the plug finishes setup")
     }
 
     func testSettingsHasANewTitleAndOpensTheChargingSchedule() {

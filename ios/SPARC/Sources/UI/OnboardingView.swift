@@ -20,6 +20,13 @@ enum OnboardingState {
         defaults.set(false, forKey: startedKey)
     }
 
+    /// The SPARC box was reset for a new owner and this iPhone has no other box: setup from Welcome, your name too.
+    static func startOver(defaults: UserDefaults = .standard) {
+        reset(defaults: defaults)
+        defaults.set(false, forKey: aboutYouKey)
+        defaults.removeObject(forKey: OwnerName.key)
+    }
+
     /// Setup shows until it is finished. UI tests open straight to Home unless they ask for setup with `--onboarding`.
     static func shows(done: Bool, demo: Bool, arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
         #if DEBUG
@@ -39,11 +46,12 @@ enum OnboardingState {
 }
 
 /// First launch: one step per screen, one obvious button, and everything technical done by itself.
-/// Welcome → your name → plug in → find and pair the SPARC box → its Wi-Fi (only if it has none) → the car → home
-/// (a Tesla only) → your routine → done. Whatever the Tesla already knows (its name, battery, charge limit and
-/// departure time) is filled in rather than asked.
+/// Welcome → your name → plug in → find and pair the SPARC box (its code, 0000, is tried by itself) → its Wi-Fi (only
+/// if it has none) → the car → home (a Tesla only) → your routine → a smart plug (optional) → done. Whatever the Tesla
+/// already knows (its name, battery, charge limit and departure time) is filled in rather than asked.
+/// Setting up another box from the app runs the same steps from "plug in", with a close button.
 struct OnboardingView: View {
-    enum Step: Int, CaseIterable { case welcome, name, plugIn, find, wifi, car, home, routine, done }
+    enum Step: Int, CaseIterable { case welcome, name, plugIn, find, wifi, car, home, routine, plug, done }
 
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
@@ -51,10 +59,22 @@ struct OnboardingView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Already set up before this version: ask only your name and home, then finish.
-    var catchUp = false
+    let catchUp: Bool
+    /// Another SPARC box, set up from the app: no welcome or name, and the box in use is never offered as the new one.
+    let newBox: Bool
     var onFinish: () -> Void
 
-    @State private var step: Step = .welcome
+    init(catchUp: Bool = false, newBox: Bool = false, onFinish: @escaping () -> Void) {
+        self.catchUp = catchUp
+        self.newBox = newBox
+        self.onFinish = onFinish
+        _step = State(initialValue: newBox ? .plugIn : .welcome)
+    }
+
+    @State private var step: Step
+    /// The box in use when a new-box setup opened. It stays saved, to switch back to.
+    @State private var startingBoxID: String?
+    @State private var startingBoxRead = false
     @State private var code = ""
     @State private var searching = false
     @State private var wifiChecked = false
@@ -82,9 +102,15 @@ struct OnboardingView: View {
     @State private var savingHome = false
     @State private var homeSummary: String?
     @State private var typingAddress = false
+    // A smart plug, optional: what Find plugs saw, one that needs its password, and the one paired.
+    @State private var foundPlugs: [FoundSmartPlug]?
+    @State private var plugNeedingPassword: FoundSmartPlug?
+    @State private var plugPassword = ""
+    @State private var pairingPlug = false
+    @State private var plugSummary: String?
     @FocusState private var focusedField: Field?
 
-    private enum Field { case code, network, password, name }
+    private enum Field { case code, network, password, name, plugPassword }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -102,6 +128,18 @@ struct OnboardingView: View {
                 .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 16)
                 .frame(maxWidth: 560).frame(maxWidth: .infinity)
         }
+        .overlay(alignment: .topLeading) {
+            if newBox, step != .done {
+                Button(action: close) {
+                    Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(SPARCTheme.muted)
+                        .frame(width: 36, height: 36).background(Color(white: 0.1), in: Circle())
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .padding(.leading, 12)
+                .accessibilityLabel("Close setup")
+                .accessibilityIdentifier("onboarding.close")
+            }
+        }
         .background { ConnectionAmbientGlow(color: SPARCTheme.spark.opacity(step == .done ? 0.22 : 0.10), top: 90) }
         .background(SPARCTheme.background.ignoresSafeArea())
         .foregroundStyle(.white)
@@ -110,7 +148,7 @@ struct OnboardingView: View {
         .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: step)
         .onAppear(perform: resume)
         .onChange(of: manager.stage) { _, _ in pairingAdvanced() }
-        .onChange(of: manager.devices) { _, devices in connectIfOnlyOne(devices) }
+        .onChange(of: manager.devices) { _, _ in connectIfOnlyOne() }
         // Bluetooth off or not allowed ends the search at once, with the reason and a way to fix it.
         .onChange(of: manager.errorMessage) { _, message in if step == .find, message != nil { searching = false } }
         .onChange(of: manager.savedController?.deviceID) { _, _ in pairingAdvanced() }
@@ -133,20 +171,21 @@ struct OnboardingView: View {
 
     // MARK: Progress
 
-    /// Five parts: you, the box (plug in, pair, Wi-Fi), the car, home, the routine.
+    /// Six parts: you, the box (plug in, pair, Wi-Fi), the car, home, the routine, a smart plug.
     private static func part(_ step: Step) -> Int {
         switch step {
         case .welcome, .name: 0
         case .plugIn, .find, .wifi: 1
         case .car: 2
         case .home: 3
-        case .routine, .done: 4
+        case .routine: 4
+        case .plug, .done: 5
         }
     }
 
-    /// The catch-up has your name, then home when there is a Tesla.
-    private var parts: Int { catchUp ? (asksHome ? 2 : 1) : 5 }
-    private var currentPart: Int { catchUp ? (step == .name ? 0 : 1) : Self.part(step) }
+    /// The catch-up has your name, then home when there is a Tesla. A new box skips you.
+    private var parts: Int { catchUp ? (asksHome ? 2 : 1) : newBox ? 5 : 6 }
+    private var currentPart: Int { catchUp ? (step == .name ? 0 : 1) : Self.part(step) - (newBox ? 1 : 0) }
 
     private var progress: some View {
         HStack(spacing: 6) {
@@ -173,6 +212,7 @@ struct OnboardingView: View {
         case .car: car
         case .home: home
         case .routine: routine
+        case .plug: plug
         case .done: done
         }
     }
@@ -227,21 +267,23 @@ struct OnboardingView: View {
                 .background(Color(white: 0.06), in: RoundedRectangle(cornerRadius: 34, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).stroke(SPARCTheme.spark.opacity(0.25)))
                 .accessibilityHidden(true)
-            title("Plug in your SPARC box").padding(.top, 28)
+            title(newBox ? "Plug in your new SPARC box" : "Plug in your SPARC box").padding(.top, 28)
             subtitle("Plug it into power near where you park, and keep your iPhone close by. It takes about a minute to start up.")
         }
     }
 
     @ViewBuilder private var find: some View {
         VStack(spacing: 0) {
-            if manager.stage == .ready, manager.savedController != nil {
+            if manager.stage == .ready, boxPaired {
                 successMark
                 title("Connected").padding(.top, 24)
                 subtitle(manager.savedController?.displayName ?? "Your SPARC box")
             } else if needsCode {
                 icon("number", size: 44)
                 title("Enter the pairing code").padding(.top, 24)
-                subtitle("You'll find it on your SPARC box's screen or on its label.")
+                subtitle(manager.acceptsPairingCode
+                         ? "This box has its own code. You'll find it on its screen or on its label."
+                         : "Enter the 64-character setup key that came with your SPARC box.")
                 TextField("Pairing code", text: $code)
                     .keyboardType(.numberPad).textContentType(.oneTimeCode)
                     .multilineTextAlignment(.center)
@@ -258,11 +300,11 @@ struct OnboardingView: View {
                 OnboardingPulse(symbol: "lock.fill", animate: !reduceMotion)
                 title("Connecting securely…").padding(.top, 24)
                 subtitle("This only takes a few seconds.")
-            } else if manager.devices.count > 1 {
-                title("Which one is yours?")
+            } else if candidates.count > 1 {
+                title(newBox ? "Which one is new?" : "Which one is yours?")
                 subtitle("We found more than one SPARC box nearby. The closest one is first.")
                 VStack(spacing: 10) {
-                    ForEach(manager.devices) { device in
+                    ForEach(candidates) { device in
                         Button { manager.connect(device) } label: {
                             HStack(spacing: 14) {
                                 ConnectionPiBoard(mini: true).frame(width: 34, height: 25)
@@ -589,6 +631,73 @@ struct OnboardingView: View {
         .accessibilityIdentifier("onboarding.ownSchedule")
     }
 
+    @ViewBuilder private var plug: some View {
+        VStack(spacing: 0) {
+            icon("powerplug.fill", size: 42)
+            title("Add a smart plug?").padding(.top, 24)
+            subtitle(store.activeConnectionMode == .tesla
+                     ? "Optional. SPARC already controls your Tesla, so you can skip this. A Shelly Plug US Gen4 lets SPARC switch a charger on and off."
+                     : "Optional. With a Shelly Plug US Gen4, SPARC can switch your charger on and off. Add the plug to the same Wi-Fi as your SPARC box in the Shelly app, then find it here.")
+            if let plugSummary {
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
+                    Text(plugSummary).sparcFont(16, weight: .semibold)
+                    Spacer(minLength: 0)
+                }
+                .padding(16).sparcSurface(radius: 20).padding(.top, 24)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("onboarding.plugPaired")
+            } else if let waiting = plugNeedingPassword {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(waiting.title).sparcFont(16, weight: .semibold)
+                    Text("This plug has a password. It goes straight to your SPARC box, encrypted.")
+                        .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    SecureField("Plug password", text: $plugPassword)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+                        .focused($focusedField, equals: .plugPassword)
+                        .padding(14)
+                        .background(Color(white: 0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .accessibilityIdentifier("onboarding.plugPassword")
+                }
+                .padding(16).sparcSurface(radius: 20).padding(.top, 24)
+            } else if let foundPlugs {
+                if foundPlugs.isEmpty {
+                    Text("No plugs found on your SPARC box's Wi-Fi. Check the plug is on and on that Wi-Fi, then look again. You can also add it later in Settings.")
+                        .sparcFont(13).foregroundStyle(SPARCTheme.warning)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 20)
+                }
+                VStack(spacing: 10) { ForEach(foundPlugs) { plugRow($0) } }.padding(.top, 20)
+            }
+            errorLine
+        }
+    }
+
+    private func plugRow(_ plug: FoundSmartPlug) -> some View {
+        Button { Task { await pairPlug(plug) } } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "powerplug").font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(plug.supported ? SPARCTheme.spark : SPARCTheme.tertiary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(plug.title).sparcFont(17, weight: .semibold)
+                    Text(plug.supported ? plug.address : "SPARC works with the Shelly Plug US Gen4")
+                        .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if plug.supported {
+                    Text("Pair").sparcFont(15, weight: .bold).foregroundStyle(SPARCTheme.onSpark)
+                        .padding(.horizontal, 14).frame(minHeight: 38)
+                        .background(SPARCTheme.spark, in: Capsule())
+                }
+            }
+            .padding(16).sparcSurface(radius: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .disabled(!plug.supported || store.busy || pairingPlug)
+        .accessibilityLabel(plug.supported ? "Pair \(plug.title)" : "\(plug.title), not supported")
+        .accessibilityIdentifier("onboarding.plug.\(plug.deviceId)")
+    }
+
     private var done: some View {
         VStack(spacing: 0) {
             successMark
@@ -604,6 +713,7 @@ struct OnboardingView: View {
                     bullet("checkmark.circle.fill", "You plug in around \(clock(plugInMinutes)) and leave at \(clock(departureMinutes))"
                            + (routineWeekend != nil && store.weekly.weekend != nil ? ", other times on weekends" : ""))
                 }
+                if let plugSummary { bullet("powerplug.fill", plugSummary) }
             }
             .padding(.top, 32)
         }
@@ -636,7 +746,7 @@ struct OnboardingView: View {
                 primary("Connect", busy: manager.isWorking) { Task { await manager.pair(setupKey: code) } }
                     .disabled(ControllerPairingCode.setupKey(for: code) == nil && code.count != 64)
                 quiet("Search again") { search() }
-            } else if !(searching || manager.stage == .scanning || pairingBusy || manager.devices.count > 1) && manager.savedController == nil {
+            } else if !(searching || manager.stage == .scanning || pairingBusy || candidates.count > 1) && !boxPaired {
                 primary("Search again") { search() }.accessibilityIdentifier("onboarding.search")
                 if bluetoothBlocked { quiet("Open iPhone Settings") { openSettings() } }
                 quiet("Other ways to connect") { manager.cancel(); showAdvanced = true }
@@ -698,7 +808,22 @@ struct OnboardingView: View {
         case .routine:
             primary("Save my routine", busy: store.busy) { Task { await saveRoutine() } }
                 .accessibilityIdentifier("onboarding.saveRoutine")
-            quiet("Skip for now") { store.errorMessage = nil; go(.done) }
+            quiet("Skip for now") { store.errorMessage = nil; go(.plug) }
+        case .plug:
+            if plugSummary != nil {
+                primary("Continue") { go(.done) }.accessibilityIdentifier("onboarding.plugContinue")
+            } else if let waiting = plugNeedingPassword {
+                primary("Pair plug", busy: pairingPlug) { Task { await pairPlug(waiting, password: plugPassword) } }
+                    .disabled(plugPassword.isEmpty || pairingPlug)
+                    .accessibilityIdentifier("onboarding.plugPair")
+                quiet("Back") { plugNeedingPassword = nil; plugPassword = ""; store.errorMessage = nil }
+            } else {
+                primary(foundPlugs == nil ? "Find plugs" : "Look again", busy: store.findingPlugs) { Task { await findPlugs() } }
+                    .disabled(store.findingPlugs || pairingPlug)
+                    .accessibilityIdentifier("onboarding.findPlugs")
+                quiet("Skip, no plug") { store.errorMessage = nil; go(.done) }
+                    .accessibilityIdentifier("onboarding.skipPlug")
+            }
         case .done:
             primary("Go to Home") { onFinish() }.accessibilityIdentifier("onboarding.finish")
         }
@@ -707,6 +832,17 @@ struct OnboardingView: View {
     // MARK: Flow
 
     private var needsCode: Bool { manager.stage == .needsKey && !manager.isWorking }
+    /// The box this setup is for is paired. In a new-box setup that is a box other than the one in use.
+    private var boxPaired: Bool {
+        guard let saved = manager.savedController else { return false }
+        return !newBox || saved.deviceID != startingBoxID
+    }
+    /// Boxes nearby to choose from. A new-box setup leaves out the boxes this iPhone already has.
+    private var candidates: [DiscoveredController] {
+        guard newBox else { return manager.devices }
+        let known = Set(([manager.savedController] + manager.otherControllers).compactMap { $0?.bluetoothPeripheralID?.uppercased() })
+        return manager.devices.filter { !known.contains($0.id.uuidString.uppercased()) }
+    }
     private var pairingBusy: Bool { manager.stage == .connecting || manager.isWorking || (manager.stage == .needsKey && manager.isWorking) }
     private var bluetoothBlocked: Bool { manager.errorMessage?.contains("Bluetooth") == true }
 
@@ -714,6 +850,14 @@ struct OnboardingView: View {
     private func resume() {
         if catchUp {
             if step == .welcome { go(.name) }
+            return
+        }
+        if newBox {
+            guard !startingBoxRead else { return }
+            startingBoxRead = true
+            startingBoxID = manager.savedController?.deviceID
+            // The box in use stays saved, to switch back to.
+            manager.keepsPreviousController = true
             return
         }
         UserDefaults.standard.set(true, forKey: OnboardingState.startedKey)
@@ -734,7 +878,7 @@ struct OnboardingView: View {
             go(asksHome ? .home : .done)
             return
         }
-        go(manager.savedController != nil ? .wifi : .plugIn)
+        go(boxPaired ? .wifi : .plugIn)
     }
 
     /// The catch-up asks for home only when a Tesla is chosen and has none yet.
@@ -757,6 +901,12 @@ struct OnboardingView: View {
         case .name: typedName = ownerName
         case .home: store.errorMessage = nil; changingHome = false
         case .routine: loadRoutine()
+        case .plug:
+            store.errorMessage = nil
+            foundPlugs = nil; plugNeedingPassword = nil; plugPassword = ""
+            if let plug = store.connections?.smartPlug, plug.verified == true, let address = plug.address {
+                plugSummary = "Smart plug at \(address) paired"
+            }
         default: break
         }
     }
@@ -791,20 +941,22 @@ struct OnboardingView: View {
     }
 
     /// One SPARC box nearby: connect to it without asking.
-    private func connectIfOnlyOne(_ devices: [DiscoveredController]) {
-        guard step == .find, devices.count == 1, manager.stage == .scanning, let only = devices.first else { return }
+    private func connectIfOnlyOne() {
+        guard step == .find, candidates.count == 1, manager.stage == .scanning, let only = candidates.first else { return }
         Task {
             // Give a second box a moment to show up before choosing for the owner.
             try? await Task.sleep(for: .seconds(1.5))
-            guard step == .find, manager.stage == .scanning, manager.devices.count == 1, manager.devices.first == only else { return }
+            guard step == .find, manager.stage == .scanning, candidates.count == 1, candidates.first == only else { return }
             manager.connect(only)
         }
     }
 
     private func pairingAdvanced() {
-        guard step == .find, manager.stage == .ready, manager.savedController != nil else { return }
+        guard step == .find, manager.stage == .ready, boxPaired else { return }
         searching = false
         store.setDemoMode(false)
+        // Nothing read from the box in use is shown as the new one's.
+        if newBox { store.clearControllerState() }
         Task {
             await store.refresh()
             try? await Task.sleep(for: .seconds(1.2))
@@ -924,7 +1076,53 @@ struct OnboardingView: View {
         await store.saveWeekly(schedule.readyToSave(plugInFallback: plugInMinutes))
         guard store.errorMessage == nil, step == .routine else { return }
         routineSaved = true
-        go(.done)
+        go(.plug)
+    }
+
+    /// The SPARC box looks for Shelly plugs on its own Wi-Fi.
+    private func findPlugs() async {
+        store.errorMessage = nil
+        if store.connections == nil || store.connectionsIsStale { await store.refresh() }
+        guard step == .plug else { return }
+        if let plugs = await store.findSmartPlugs(), step == .plug { foundPlugs = plugs }
+    }
+
+    /// Saves the plug on the box and checks it, without switching its outlet. A plug with a password asks for it first.
+    private func pairPlug(_ plug: FoundSmartPlug, password: String? = nil) async {
+        store.errorMessage = nil
+        if plug.authRequired, (password ?? "").isEmpty {
+            plugNeedingPassword = plug
+            focusedField = .plugPassword
+            return
+        }
+        guard let settings = store.connections else {
+            store.errorMessage = "Connect to your SPARC box before adding a plug."
+            return
+        }
+        pairingPlug = true
+        defer { pairingPlug = false }
+        focusedField = nil
+        let source: VehicleDataSource = store.activeConnectionMode == .tesla ? .tesla : .virtual
+        await store.saveConnectionSettings(ConnectionSettingsUpdate(mode: .smartPlug,
+            smartPlug: .init(address: plug.address, vehicleSource: source), expectedRevision: settings.revision))
+        guard store.errorMessage == nil, step == .plug else { return }
+        await store.checkSmartPlug(password: password)
+        plugPassword = ""
+        guard store.errorMessage == nil, step == .plug else { return }
+        if store.connections?.smartPlug.verified == true {
+            plugNeedingPassword = nil
+            plugSummary = "\(plug.title) paired"
+        } else {
+            store.errorMessage = store.connections?.smartPlug.error ?? "SPARC couldn't check the plug. Check it's on, then try again."
+        }
+    }
+
+    /// Leaves a new-box setup. Before the new box is paired, the box in use reconnects by itself.
+    private func close() {
+        focusedField = nil
+        if !boxPaired { manager.cancel() }
+        manager.keepsPreviousController = true
+        onFinish()
     }
 
     private func clock(_ minutes: Int) -> String { SPARCFormat.time(SPARCFormat.clockDate(minutes)) }
@@ -936,7 +1134,12 @@ struct OnboardingView: View {
     // MARK: Pieces
 
     @ViewBuilder private var errorLine: some View {
-        if let message = step == .car ? store.errorMessage.map(TeslaMessage.friendly) : manager.errorMessage {
+        let message: String? = switch step {
+        case .car: store.errorMessage.map(TeslaMessage.friendly)
+        case .plug: store.errorMessage
+        default: manager.errorMessage
+        }
+        if let message {
             Text(message).sparcFont(13).foregroundStyle(SPARCTheme.warning)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 16)
@@ -992,6 +1195,17 @@ struct OnboardingView: View {
         Button(title, action: action)
             .sparcFont(15, weight: .semibold).foregroundStyle(SPARCTheme.muted)
             .frame(maxWidth: .infinity, minHeight: 44)
+    }
+}
+
+extension View {
+    /// The guided setup for another SPARC box, over the whole screen: the same steps as the first launch.
+    func newBoxSetup(isPresented: Binding<Bool>, store: AppStore, manager: ProvisioningManager) -> some View {
+        fullScreenCover(isPresented: isPresented) {
+            OnboardingView(newBox: true) { isPresented.wrappedValue = false }
+                .environmentObject(store)
+                .environmentObject(manager)
+        }
     }
 }
 

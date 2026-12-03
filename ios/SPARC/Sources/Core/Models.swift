@@ -336,6 +336,20 @@ struct ControllerConnections: Codable, Equatable, Sendable {
     }
 }
 
+/// A Shelly device the SPARC box found on its own Wi-Fi (`find_smart_plugs`). Finding one changes nothing on it.
+struct FoundSmartPlug: Codable, Equatable, Identifiable, Sendable {
+    let address: String
+    let deviceId: String
+    let model: String?
+    let deviceName: String
+    let name: String?
+    let authRequired: Bool
+    let supported: Bool
+    var id: String { deviceId }
+    /// The owner's own name for the plug when it has one, else its model's name.
+    var title: String { name ?? deviceName }
+}
+
 struct ConnectionSettingsUpdate: Encodable, Sendable {
     struct Virtual: Encodable, Sendable {
         var model: VirtualVehicleModel?

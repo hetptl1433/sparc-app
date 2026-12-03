@@ -266,7 +266,9 @@ final class ControllerExchangeGate {
             self.connectionFailed(ControllerConnectionError.timeout)
         }
     }
-    func pair(setupKey: String) async {
+    /// `automatic`: the app is trying the default code by itself. It waits less, and a wrong code just shows the code
+    /// field, with no error about a code nobody typed.
+    func pair(setupKey: String, automatic: Bool = false) async {
         guard stage == .needsKey, let info, !isWorking else { return }
         let entered = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
         // The Pi silently ignores a request sealed with the wrong key, so sending a short code to a
@@ -280,7 +282,7 @@ final class ControllerExchangeGate {
         let setupKey = ControllerPairingCode.setupKey(for: entered) ?? entered
         do {
             codec = try ControllerWireCodec(setupKey: setupKey, info: info, client: .current)
-            let reply = try await exchange(operation: "pair")
+            let reply = try await exchange(operation: "pair", timeout: automatic ? 8 : 15)
             guard generation == attempt else { return }
             guard reply.body?["deviceId"]?.string == info.deviceId else { throw ControllerConnectionError.invalidMessage }
             let host = reply.body?["host"]?.string ?? "sparc-\(info.deviceId.prefix(8)).local"
@@ -301,7 +303,10 @@ final class ControllerExchangeGate {
             if Task.isCancelled || error is CancellationError { cancel(); return }
             pendingController = nil; codec = nil
             // No reply to `pair` almost always means the code or key was wrong: the Pi drops what it can't open.
-            if case .timeout? = error as? ControllerConnectionError {
+            if automatic {
+                errorMessage = nil
+                statusMessage = "Enter this controller’s pairing code or its 64-character setup key."
+            } else if case .timeout? = error as? ControllerConnectionError {
                 errorMessage = "No answer from the controller. The code or setup key is probably wrong. Check it and try again."
             } else {
                 errorMessage = error.localizedDescription
@@ -485,7 +490,7 @@ final class ControllerExchangeGate {
         // they can need more than 15 seconds, and a timeout there must not look like a lost controller.
         let timeout: UInt64 = (operation.hasPrefix("tesla_") || operation == "activate_connection") ? 45
             : (["get_savings", "get_history", "get_rates"].contains(operation) ? 40
-            : (["check_smart_plug", "set_smart_plug_power"].contains(operation) ? 30 : 15))
+            : (["check_smart_plug", "set_smart_plug_power", "find_smart_plugs"].contains(operation) ? 30 : 15))
         return try await routedExchange(controller: controller, operation: operation, body: body, timeout: timeout)
     }
 
@@ -670,6 +675,22 @@ final class ControllerExchangeGate {
         peripheral = nil; infoCharacteristic = nil; writeCharacteristic = nil; notifyCharacteristic = nil; info = nil; codec = nil
         connectedDeviceName = nil; receiveBuffer = ControllerNotificationStream()
         if let previous { central?.cancelPeripheralConnection(previous) }
+    }
+    /// The box in use went to a new owner and no longer knows this iPhone. A kept box takes its place, so nothing
+    /// is ever left without a box while others are saved; with none kept, this iPhone forgets it and setup starts over.
+    /// Returns the box now in use, if any.
+    @discardableResult
+    func forgetForNewOwner() -> PairedController? {
+        guard let gone = savedController else { return nil }
+        if let next = otherControllers.first {
+            switchController(to: next)
+            if savedController?.deviceID == next.deviceID {
+                removeOtherController(gone)
+                return next
+            }
+        }
+        forget()
+        return savedController
     }
     func forget() {
         cancel()
@@ -891,20 +912,23 @@ final class ControllerExchangeGate {
         } else {
             stage = .needsKey
             acceptsPairingCode = info?.capabilities.contains("pairing-code") == true
-            let keyMessage = acceptsPairingCode
-                ? "Enter this controller’s pairing code or its 64-character setup key."
-                : "This controller has no pairing code. Enter its 64-character setup key."
-            #if DEBUG
             if acceptsPairingCode {
-                // Connect without typing; the code field appears only if this fails.
+                // SPARC boxes come with the code 0000: connect without typing. The code field appears only if the
+                // box has another code.
                 statusMessage = "Connecting to your controller…"
-                Task { await pair(setupKey: ControllerPairingCode.default) }
+                // Busy from now on, so the code field never flashes up before the default code is tried.
+                isWorking = true
+                let attempt = generation
+                Task {
+                    // Connecting elsewhere or cancelling in between already cleared `isWorking`.
+                    guard generation == attempt else { return }
+                    isWorking = false
+                    guard stage == .needsKey else { return }
+                    await pair(setupKey: ControllerPairingCode.default, automatic: true)
+                }
             } else {
-                statusMessage = keyMessage
+                statusMessage = "This controller has no pairing code. Enter its 64-character setup key."
             }
-            #else
-            statusMessage = keyMessage
-            #endif
         }
     }
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {

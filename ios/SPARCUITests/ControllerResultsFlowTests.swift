@@ -25,6 +25,20 @@ final class ControllerResultsFlowTests: XCTestCase {
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "selected == true"), object: button)
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
     }
+    /// Taps a button once it sits clear of the floating tab bar, as a person would scroll it into view first.
+    /// XCUITest counts a button under the bar as hittable, and its tap then lands on the bar (the Plan tab).
+    private func tapClearOfTabBar(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5), "Missing \(element)", file: file, line: line)
+        let window = app.windows.firstMatch
+        let bar = app.buttons["tab.home"]
+        let barTop = (bar.exists ? bar.frame.minY : window.frame.maxY) - 12
+        for _ in 0..<8 where element.frame.maxY > barTop || !element.isHittable {
+            window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62))
+                .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42)))
+        }
+        XCTAssertLessThanOrEqual(element.frame.maxY, barTop, "\(element) is still under the tab bar", file: file, line: line)
+        element.tap()
+    }
 
     func testRecordsKeepExtraCostAndUnavailableAmountsVisible() {
         openTab("home")
@@ -240,7 +254,7 @@ final class ControllerResultsFlowTests: XCTestCase {
             let button = app.buttons[item.button]
             XCTAssertTrue(button.waitForExistence(timeout: 5), item.state)
             XCTAssertTrue(button.isEnabled, "\(item.state): the command stays on offer")
-            button.tap()
+            tapClearOfTabBar(button)
             let alert = app.alerts[item.warning]
             XCTAssertTrue(alert.waitForExistence(timeout: 5),
                           "\(item.state): expected \(item.warning), saw \(app.alerts.firstMatch.exists ? app.alerts.firstMatch.label : "no warning")")
@@ -267,7 +281,7 @@ final class ControllerResultsFlowTests: XCTestCase {
     func testTeslaSettingsShowPermissionsAndSaveHome() {
         launchTesla("stopped", ["--tesla-charging-only"])
         app.buttons["home.settings"].tap()
-        app.buttons["settings.teslaCar"].tap()
+        tapClearOfTabBar(app.buttons["settings.teslaCar"])
         let location = app.descendants(matching: .any)["tesla.permission.location"]
         for _ in 0..<6 where !(location.exists && location.isHittable) { app.swipeUp() }
         XCTAssertTrue(location.exists)
@@ -279,17 +293,17 @@ final class ControllerResultsFlowTests: XCTestCase {
 
         launchTesla("stopped")
         app.buttons["home.settings"].tap()
-        app.buttons["settings.teslaCar"].tap()
+        tapClearOfTabBar(app.buttons["settings.teslaCar"])
         let home = app.descendants(matching: .any)["tesla.home"]
         for _ in 0..<6 where !(home.exists && home.isHittable) { app.swipeUp() }
         XCTAssertTrue(home.exists)
         XCTAssertTrue(home.label.contains("Your Tesla is home now."), home.label)
         XCTAssertFalse(app.buttons["tesla.allowMore"].exists)
         capture("tesla-settings-home")
-        app.buttons["tesla.clearHome"].tap()
+        tapClearOfTabBar(app.buttons["tesla.clearHome"])
         let setHome = app.buttons["tesla.setHome"]
         XCTAssertTrue(setHome.waitForExistence(timeout: 8))
-        setHome.tap()
+        tapClearOfTabBar(setHome)
         XCTAssertTrue(home.waitForExistence(timeout: 8), "Home saved again")
     }
 
@@ -319,7 +333,7 @@ final class ControllerResultsFlowTests: XCTestCase {
         for _ in 0..<4 where !(reset.exists && reset.isHittable) { app.swipeUp() }
         XCTAssertTrue(reset.waitForExistence(timeout: 5))
         XCTAssertTrue(reset.isEnabled)
-        reset.tap()
+        tapClearOfTabBar(reset)
         let confirm = app.buttons["Erase and reset"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
@@ -330,6 +344,27 @@ final class ControllerResultsFlowTests: XCTestCase {
         row.tap()
         XCTAssertTrue(app.buttons["profile.disconnect"].waitForExistence(timeout: 5), "This phone stays connected after a reset")
         XCTAssertEqual(field.value as? String, "SPARC")
+    }
+
+    func testTheBoxCanBeResetForANewOwner() {
+        launchTesla("stopped", ["--profile-name", "Garage"])
+        app.buttons["home.settings"].tap()
+        let row = app.buttons["settings.profile"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let newOwner = app.buttons["profile.resetNewOwner"]
+        for _ in 0..<5 where !(newOwner.exists && newOwner.isHittable) { app.swipeUp() }
+        XCTAssertTrue(newOwner.waitForExistence(timeout: 5))
+        XCTAssertTrue(newOwner.isEnabled)
+        tapClearOfTabBar(newOwner)
+        let confirm = app.buttons["Erase everything"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Reset for a new owner?"].exists)
+        capture("profile-new-owner")
+        confirm.tap()
+        // This iPhone forgets the box, so SPARC leaves the box's profile page by itself, and the box is called SPARC.
+        let back = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "SPARC,"), object: row)
+        XCTAssertEqual(XCTWaiter.wait(for: [back], timeout: 10), .completed, "The box is called SPARC again: \(row.label)")
     }
 
     private func launchSlowController() {

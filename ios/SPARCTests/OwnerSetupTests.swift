@@ -27,6 +27,28 @@ final class OwnerSetupTests: XCTestCase {
                                                     arguments: ["--uitesting"]))
     }
 
+    func testStartingOverForANewOwnerForgetsTheNameAndShowsWelcome() {
+        let name = "sparc.tests.startOver.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(true, forKey: OnboardingState.doneKey)
+        defaults.set(true, forKey: OnboardingState.startedKey)
+        defaults.set(true, forKey: OnboardingState.aboutYouKey)
+        defaults.set("Het", forKey: OwnerName.key)
+        OnboardingState.startOver(defaults: defaults)
+        XCTAssertFalse(defaults.bool(forKey: OnboardingState.doneKey))
+        XCTAssertFalse(defaults.bool(forKey: OnboardingState.startedKey))
+        XCTAssertFalse(defaults.bool(forKey: OnboardingState.aboutYouKey))
+        XCTAssertNil(defaults.string(forKey: OwnerName.key))
+        XCTAssertTrue(OnboardingState.shows(done: defaults.bool(forKey: OnboardingState.doneKey), demo: false, arguments: []))
+        // An old box answers the new-owner reset as if its confirmation were missing: the owner is told to update it.
+        let refused = NewOwnerReset.explain(ControllerConnectionError.unavailable("Confirm the reset to erase SPARC's settings."))
+        XCTAssertEqual(refused.localizedDescription, ControllerAccountRequest.newOwnerUpdate)
+        XCTAssertEqual(NewOwnerReset.explain(ControllerConnectionError.timeout).localizedDescription,
+                       ControllerConnectionError.timeout.localizedDescription)
+        XCTAssertEqual(ControllerAccountRequest.newOwnerBody, ["confirm": .string("new-owner")])
+    }
+
     func testAHomeIsSentAsCoordinatesWithItsAddress() throws {
         let place = HomePlace(latitude: 41.8789, longitude: -87.6359, label: " 233 S Wacker Dr,\n Chicago, IL ")
         XCTAssertNoThrow(try place.validate())
@@ -95,4 +117,86 @@ final class OwnerSetupTests: XCTestCase {
         XCTAssertEqual(store.errorMessage, HomeRequest.Problem.place.errorDescription)
     }
     #endif
+}
+
+/// Check my setup and Find plugs: what a test owner sees when setting SPARC up alone.
+final class SetupCheckTests: XCTestCase {
+    private func connections(teslaConfigured: Bool = true, authorized: Bool = false, vehicleId: String? = nil,
+                             keyPaired: Bool? = nil, plugAddress: String? = nil, plugVerified: Bool? = nil) -> ControllerConnections {
+        var tesla = ControllerConnections.Tesla(configured: teslaConfigured, authorized: authorized, status: "x", vehicleName: nil,
+                                                error: nil, vehicleId: vehicleId, vehicles: [], keyPairingURL: nil,
+                                                commandsReady: nil, chargeState: nil)
+        tesla.keyPaired = keyPaired
+        var plug = ControllerConnections.SmartPlug(address: plugAddress, vehicleSource: .virtual, status: "x")
+        plug.verified = plugVerified
+        return ControllerConnections(revision: 1, mode: .virtual, activeMode: .virtual,
+                                     virtual: .init(model: .cybertruck, batteryPercent: 40, pluggedIn: true),
+                                     smartPlug: plug, tesla: tesla)
+    }
+
+    private func states(_ items: [SetupCheck]) -> [String: SetupCheck.State] {
+        Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.state) })
+    }
+
+    func testANewOwnerIsToldToConnectTheBoxFirst() {
+        let items = SetupCheck.items(paired: false, reachable: false, boxName: nil, transport: "Bluetooth",
+                                     connections: nil, connectionsStale: false)
+        XCTAssertEqual(items.map(\.id), ["box", "tesla", "plug"])
+        XCTAssertEqual(items[0].fix, .box)
+        XCTAssertTrue(items[0].detail.contains("0000"))
+        XCTAssertEqual(states(items), ["box": .todo, "tesla": .waiting, "plug": .optional])
+        XCTAssertEqual(SetupCheck.summary(items), "2 things left")
+    }
+
+    func testTeslaStepsGoSignInThenCarThenApprovalThenReady() {
+        func tesla(_ value: ControllerConnections) -> SetupCheck {
+            SetupCheck.items(paired: true, reachable: true, boxName: "SPARC-AEE2", transport: "Bluetooth",
+                             connections: value, connectionsStale: false)[1]
+        }
+        XCTAssertEqual(tesla(connections(teslaConfigured: false)).fix, nil)
+        XCTAssertTrue(tesla(connections(teslaConfigured: false)).detail.contains("no Tesla setup"))
+        XCTAssertEqual(tesla(connections()).detail, "Sign in to Tesla.")
+        XCTAssertEqual(tesla(connections(authorized: true)).detail, "Signed in. Choose your car.")
+        XCTAssertTrue(tesla(connections(authorized: true, vehicleId: "1", keyPaired: false)).detail.contains("Approve SPARC"))
+        let ready = tesla(connections(authorized: true, vehicleId: "1", keyPaired: true))
+        XCTAssertEqual(ready.state, .ok)
+        XCTAssertEqual(ready.fix, .tesla)
+    }
+
+    func testThePlugIsOptionalUntilSavedAndThenMustAnswer() {
+        func plug(_ value: ControllerConnections) -> SetupCheck {
+            SetupCheck.items(paired: true, reachable: true, boxName: "SPARC-AEE2", transport: "Wi-Fi",
+                             connections: value, connectionsStale: false)[2]
+        }
+        XCTAssertEqual(plug(connections()).state, .optional)
+        XCTAssertEqual(plug(connections(plugAddress: "192.168.1.50", plugVerified: false)).state, .todo)
+        XCTAssertEqual(plug(connections(plugAddress: "192.168.1.50", plugVerified: true)).state, .ok)
+        let all = SetupCheck.items(paired: true, reachable: true, boxName: "SPARC-AEE2", transport: "Wi-Fi",
+                                   connections: connections(authorized: true, vehicleId: "1", keyPaired: true),
+                                   connectionsStale: false)
+        XCTAssertEqual(SetupCheck.summary(all), "Everything works")
+        XCTAssertEqual(all[0].detail, "Connected · SPARC-AEE2 over Wi-Fi")
+    }
+
+    func testAnUnreachableBoxWaitsAndHidesItsLastSavedState() {
+        let items = SetupCheck.items(paired: true, reachable: false, boxName: "SPARC-AEE2", transport: "Bluetooth",
+                                     connections: connections(authorized: true), connectionsStale: true)
+        XCTAssertEqual(states(items), ["box": .waiting, "tesla": .waiting, "plug": .optional])
+        XCTAssertTrue(items[0].detail.contains("SPARC-AEE2"))
+    }
+
+    func testFoundPlugsDecodeFromTheBoxReply() throws {
+        let body: [String: WireValue] = ["plugs": .array([
+            .object(["address": .string("192.168.1.50"), "deviceId": .string("shellyplugusg4-abc"), "model": .string("S4PL-00116US"),
+                     "deviceName": .string("Shelly Plug US Gen4"), "name": .null, "authRequired": .bool(true), "supported": .bool(true)]),
+            .object(["address": .string("192.168.1.40"), "deviceId": .string("shelly1-x"), "model": .string("S3SW-001X16EU"),
+                     "deviceName": .string("Mini1G3"), "name": .string("Porch"), "authRequired": .bool(false), "supported": .bool(false)]),
+        ])]
+        let plugs = try FoundSmartPlugs.decode(body)
+        XCTAssertEqual(plugs.map(\.address), ["192.168.1.50", "192.168.1.40"])
+        XCTAssertEqual(plugs[0].title, "Shelly Plug US Gen4")
+        XCTAssertEqual(plugs[1].title, "Porch")
+        XCTAssertTrue(plugs[0].authRequired)
+        XCTAssertFalse(plugs[1].supported)
+    }
 }

@@ -11,7 +11,7 @@ actor HistoryInterfaceFixture: ControllerClient {
     /// `--profile-name NAME`: the SPARC box's name (SPARC when absent).
     private var profileName: String?
     /// How many times this phone asked the Pi to reset or to forget it.
-    private(set) var resets = 0, forgets = 0
+    private(set) var resets = 0, forgets = 0, newOwnerResets = 0
     private var activeMode: ControllerConnectionMode
     /// `--tesla-state charging|stopped|unplugged|complete|asleep|away`: what the fixed Tesla is doing.
     private var teslaState = "charging"
@@ -267,6 +267,11 @@ actor HistoryInterfaceFixture: ControllerClient {
         try await pauseForInterfaceTest()
         resets += 1
         profileName = nil; teslaCar = nil; activeMode = .virtual
+    }
+    /// Like the Pi: a reset that also forgets every phone and the charging history.
+    func resetControllerForNewOwner() async throws {
+        try await resetController()
+        newOwnerResets += 1
     }
 }
 #endif

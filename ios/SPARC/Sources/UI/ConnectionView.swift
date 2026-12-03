@@ -1080,6 +1080,7 @@ struct ConnectionView: View {
     /// A sync or reconnect started from this screen is running.
     @State private var working = false
     @State private var showSetup = false
+    @State private var showNewBox = false
     @State private var confirmForget = false
     @State private var actionError: String?
 
@@ -1155,7 +1156,7 @@ struct ConnectionView: View {
                 case .offline:
                     offlineActions.padding(.top, 20)
                 case .none:
-                    SPARCActionButton(title: "Connect a controller", symbol: "plus", kind: .primary, height: 58) { showSetup = true }
+                    SPARCActionButton(title: "Set up your SPARC box", symbol: "plus", kind: .primary, height: 58) { showNewBox = true }
                         .accessibilityIdentifier("connection.connect")
                         .padding(.top, 24)
                 }
@@ -1178,6 +1179,7 @@ struct ConnectionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(SPARCTheme.background, for: .navigationBar)
         .navigationDestination(isPresented: $showSetup) { ControllerSetupView() }
+        .newBoxSetup(isPresented: $showNewBox, store: store, manager: manager)
         .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: look)
         .task {
             // Fresh Pi facts each time the screen opens, but only while the controller is reachable.
@@ -1405,8 +1407,8 @@ struct ConnectionView: View {
                     .accessibilityIdentifier("connection.statusWiFi")
                     optionDivider
                 }
-                Button { showSetup = true } label: {
-                    optionRow(controller == nil ? "Connect a controller" : "Connect another controller", chevron: true)
+                Button { showNewBox = true } label: {
+                    optionRow(controller == nil ? "Set up your SPARC box" : "Set up another SPARC box", chevron: true)
                 }
                 .buttonStyle(SPARCPressStyle())
                 .accessibilityIdentifier("connection.connectAnother")
@@ -1466,7 +1468,7 @@ struct ConnectionView: View {
                 }
             }
             if manager.otherControllers.isEmpty {
-                Text("Connect another controller and choose Keep both to switch between them here.")
+                Text("Set up another SPARC box and it shows up here, to switch between them.")
                     .sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -45,6 +45,8 @@ protocol ControllerClient: Sendable {
     func setVirtualCarState(batteryPercent: Double, pluggedIn: Bool) async throws
     func saveConnectionSettings(_ value: ConnectionSettingsUpdate) async throws
     func checkSmartPlug(password: String?) async throws
+    /// Shelly devices on the SPARC box's Wi-Fi, read-only. Takes up to about 10 seconds.
+    func findSmartPlugs() async throws -> [FoundSmartPlug]
     func setSmartPlugPower(on: Bool) async throws
     func authorizeTesla() async throws -> TeslaAuthorization
     func completeTeslaAuthorization(code: String, state: String) async throws
@@ -64,6 +66,9 @@ protocol ControllerClient: Sendable {
     func forgetThisPhone() async throws
     /// Erases the owner's settings, car sign-ins and saved phones on the Pi and names it SPARC again. Wi-Fi, pairing and history stay.
     func resetController() async throws
+    /// Readies the box for someone else: also erases charging history and every phone, this one included.
+    /// Wi-Fi, pairing and the box's Tesla app setup stay.
+    func resetControllerForNewOwner() async throws
     /// When you usually plug in: your setup answer, what the Pi learned, and your latest plug-ins.
     func fetchChargingHabits() async throws -> ChargingHabits
     /// Saves the time you usually plug in (minutes after midnight, Chicago), or forgets it with nil.
@@ -77,6 +82,16 @@ enum ControllerAccountRequest {
     static let saveProfile = "set_profile", forgetPhone = "forget_client", reset = "reset_controller"
     static func profileBody(_ name: String) -> [String: WireValue] { ["name": .string(name)] }
     static let resetBody: [String: WireValue] = ["confirm": .string("reset")]
+    static let newOwnerBody: [String: WireValue] = ["confirm": .string("new-owner")]
+    static let newOwnerUpdate = "Update your SPARC box's software to reset it for a new owner."
+}
+
+/// A box from before the new-owner reset refuses its confirmation as if it were missing; say what to do instead.
+enum NewOwnerReset {
+    static func explain(_ error: Error) -> Error {
+        error.localizedDescription.contains("Confirm the reset")
+            ? ControllerConnectionError.unavailable(ControllerAccountRequest.newOwnerUpdate) : error
+    }
 }
 
 /// A Pi that holds one Tesla account rejects extra fields, so "remove everything" sends an empty body.
@@ -117,6 +132,9 @@ extension ControllerClient {
     func resetController() async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box's software to reset it from your iPhone.")
     }
+    func resetControllerForNewOwner() async throws {
+        throw ControllerConnectionError.unavailable(ControllerAccountRequest.newOwnerUpdate)
+    }
     func fetchChargingHabits() async throws -> ChargingHabits {
         throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
     }
@@ -132,6 +150,9 @@ extension ControllerClient {
     }
     func checkSmartPlug(password: String?) async throws {
         throw ControllerConnectionError.unavailable("Update the controller to check a smart plug.")
+    }
+    func findSmartPlugs() async throws -> [FoundSmartPlug] {
+        throw ControllerConnectionError.unavailable("Update your SPARC box's software to find plugs. You can still type the plug's IP address.")
     }
     func authorizeTesla() async throws -> TeslaAuthorization {
         throw ControllerConnectionError.unavailable("Tesla authorization requires private configuration on the Pi.")
@@ -251,6 +272,9 @@ actor LocalControllerClient: ControllerClient {
         _ = try await exchange(operation: "check_smart_plug", body: body)
     }
     func setSmartPlugPower(on: Bool) async throws { _ = try await exchange(operation: "set_smart_plug_power", body: ["on": .bool(on)]) }
+    func findSmartPlugs() async throws -> [FoundSmartPlug] {
+        try FoundSmartPlugs.decode(try await exchange(operation: "find_smart_plugs"))
+    }
     func authorizeTesla() async throws -> TeslaAuthorization {
         let value: TeslaAuthorization = try decode(try await exchange(operation: "tesla_authorize"))
         try value.validate(); return value
@@ -269,6 +293,10 @@ actor LocalControllerClient: ControllerClient {
     func forgetThisPhone() async throws { _ = try await exchange(operation: ControllerAccountRequest.forgetPhone) }
     func resetController() async throws {
         _ = try await exchange(operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
+    }
+    func resetControllerForNewOwner() async throws {
+        do { _ = try await exchange(operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.newOwnerBody) }
+        catch { throw NewOwnerReset.explain(error) }
     }
     func fetchChargingHabits() async throws -> ChargingHabits {
         let reply: ChargingHabitsReply = try decode(try await exchange(operation: ChargingHabitsRequest.get))
@@ -369,6 +397,7 @@ actor LocalControllerClient: ControllerClient {
         let id = UUID().uuidString.lowercased()
         var request = URLRequest(url: try ControllerAddress.url(host: controller.host, port: controller.port, path: "/v1/exchange"))
         if operation.hasPrefix("tesla_") || operation == "activate_connection" { request.timeoutInterval = 45 }
+        if operation == "find_smart_plugs" { request.timeoutInterval = 30 }
         request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try codec.sealRequest(operation: operation, body: body, id: id, timestamp: info.serverTime)
         let response = try codec.openResponse(try await fetch(request), expectedID: id)
@@ -544,7 +573,9 @@ actor ControllerClientRouter: ControllerClient {
     }
 
     /// Reads can be repeated safely over Bluetooth; changes are never sent twice.
-    private static func isRead(_ operation: String) -> Bool { operation.hasPrefix("get_") || operation == "ping" || operation == "status" }
+    private static func isRead(_ operation: String) -> Bool {
+        operation.hasPrefix("get_") || ["ping", "status", "find_smart_plugs"].contains(operation)
+    }
 
     func fetchSnapshot() async throws -> ChargeSnapshot {
         if let controller = try bluetoothController() {
@@ -656,6 +687,12 @@ actor ControllerClientRouter: ControllerClient {
             _ = try await exchangeNearby(controller: controller, operation: "set_smart_plug_power", body: ["on": .bool(on)])
         } else { try await lan.setSmartPlugPower(on: on) }
     }
+    func findSmartPlugs() async throws -> [FoundSmartPlug] {
+        if let controller = try bluetoothController() {
+            return try FoundSmartPlugs.decode(try await exchangeNearby(controller: controller, operation: "find_smart_plugs", body: [:]))
+        }
+        return try await lan.findSmartPlugs()
+    }
     func authorizeTesla() async throws -> TeslaAuthorization {
         if let controller = try bluetoothController() {
             let result = try await exchangeNearby(controller: controller, operation: "tesla_authorize", body: [:])
@@ -695,6 +732,14 @@ actor ControllerClientRouter: ControllerClient {
         if let controller = try bluetoothController() {
             _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
         } else { try await lan.resetController() }
+    }
+    func resetControllerForNewOwner() async throws {
+        if let controller = try bluetoothController() {
+            do {
+                _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.reset,
+                                             body: ControllerAccountRequest.newOwnerBody)
+            } catch { throw NewOwnerReset.explain(error) }
+        } else { try await lan.resetControllerForNewOwner() }
     }
     func fetchChargingHabits() async throws -> ChargingHabits {
         guard let controller = try bluetoothController() else { return try await lan.fetchChargingHabits() }
@@ -749,3 +794,14 @@ actor ControllerClientRouter: ControllerClient {
         try ControllerJSON.decoder.decode(T.self, from: ControllerJSON.encoder.encode(body))
     }
 }
+
+/// Decodes the `find_smart_plugs` reply, keeping only entries the app can use.
+enum FoundSmartPlugs {
+    static func decode(_ body: [String: WireValue]) throws -> [FoundSmartPlug] {
+        struct Reply: Decodable { let plugs: [FoundSmartPlug] }
+        let data = try ControllerJSON.encoder.encode(body)
+        let plugs = try JSONDecoder().decode(Reply.self, from: data).plugs
+        return Array(plugs.filter { !$0.address.isEmpty && $0.address.count <= 64 }.prefix(32))
+    }
+}
+

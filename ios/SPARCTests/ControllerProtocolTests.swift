@@ -288,6 +288,27 @@ final class ControllerProtocolTests: XCTestCase {
     }
 
     @MainActor
+    func testABoxGivenToANewOwnerIsReplacedByAKeptOneOrLeavesNothing() async throws {
+        let original = pairedController()
+        let other = secondController()
+        let storage = MemoryControllerCredentialStore(original)
+        let manager = ProvisioningManager(vault: storage, pairController: { _, _ in other })
+        await manager.pairOnLAN(host: "192.168.1.50", setupKey: other.setupKey)
+        XCTAssertEqual(manager.savedController, other)
+        // The new box goes to someone else: the kept one takes over, and the given-away box is gone from this iPhone.
+        XCTAssertEqual(manager.forgetForNewOwner(), original)
+        XCTAssertEqual(manager.savedController, original)
+        XCTAssertEqual(try storage.load(), original)
+        XCTAssertEqual(manager.otherControllers, [])
+        XCTAssertEqual(try storage.loadOthers(), [])
+        // The last box goes too: nothing is left, so setup starts over.
+        XCTAssertNil(manager.forgetForNewOwner())
+        XCTAssertNil(manager.savedController)
+        XCTAssertNil(try storage.load())
+        XCTAssertNil(manager.forgetForNewOwner(), "with no box there is nothing to forget")
+    }
+
+    @MainActor
     func testReconnectingTheSameControllerDoesNotListItTwice() async throws {
         let original = pairedController()
         let storage = MemoryControllerCredentialStore(original)
