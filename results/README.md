@@ -11,6 +11,7 @@ The headline results, written to be easy to read. Open `index.html` in a browser
 | `details.html` | Every study with its error bars, for reviewers |
 | Test models | In SPARC only (`./start.command`, then the home page): test AI forecasters yourself with one click |
 | `sparc-live-replay/` | The Pi's own planner replayed on real nights (a Cybertruck, a TeslaMate car, four Tesla Charge Stats cars and 267 Norwegian households) against fixed and hourly plans starting at 6 PM or 11 PM, with no peeking at future prices |
+| `nipsco-replay/` | The same nights on Indiana's rates: NIPSCO's flat Rate 611 (no time-of-day savings today), an hourly MISO-based rate NIPSCO could offer, and the time-of-use rates and off-peak EV programs of Duke, I&M, AES and CenterPoint |
 | `charging-history/daily-savings.csv` | Daily and cumulative savings on the custom charging dataset: standard immediate charging versus SPARC time-of-day delivery. Dates are grouped by session start in Chicago time. |
 
 How the files fit together:
