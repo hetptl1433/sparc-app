@@ -19,6 +19,8 @@ struct ControllerSetupView: View {
     @State private var code = ""
     /// A pairing code typed before connecting; it is used once the controller asks for a key.
     @State private var stashedCode = ""
+    /// Asks whether to keep or replace the saved controller before searching for another one.
+    @State private var confirmAnother = false
     @FocusState private var focused: Field?
 
     private enum Field { case key, lanKey, code, host }
@@ -97,8 +99,31 @@ struct ControllerSetupView: View {
         .onChange(of: manager.isWorking) { _, _ in submitStashedCode() }
         .onDisappear {
             setupKey = ""; code = ""; stashedCode = ""
+            manager.keepsPreviousController = true
             if startedHere && manager.stage != .ready { manager.cancel() }
         }
+        .confirmationDialog("Connect another controller?", isPresented: $confirmAnother, titleVisibility: .visible) {
+            Button("Keep both") {
+                manager.keepsPreviousController = true
+                startSearch()
+            }
+            .accessibilityIdentifier("setup.keepBoth")
+            Button("Replace \(savedName)", role: .destructive) {
+                manager.keepsPreviousController = false
+                startSearch()
+            }
+            .accessibilityIdentifier("setup.replaceSaved")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(savedName) is saved on this iPhone. Keep both to switch between them any time, or replace it.")
+        }
+    }
+
+    private var savedName: String { manager.savedController?.bluetoothName ?? "your controller" }
+
+    /// With a controller already saved, searching for another one asks first whether to keep it.
+    private func connectAnother() {
+        if manager.savedController == nil { startSearch() } else { confirmAnother = true }
     }
 
     // MARK: Hero
@@ -130,7 +155,7 @@ struct ControllerSetupView: View {
     }
 
     private var heroTitle: String {
-        if needsKey { return "Enter the pairing code" }
+        if needsKey { return manager.acceptsPairingCode ? "Enter the pairing code" : "Enter the setup key" }
         if phase == .found { return visibleDevices.count > 1 ? "Found your controllers" : "Found your controller" }
         if stage == .scanning { return "Looking nearby…" }
         if noControllerFound { return "No controller found" }
@@ -138,7 +163,10 @@ struct ControllerSetupView: View {
     }
 
     private var heroSubtitle: String? {
-        if needsKey { return "Enter the code or 64-character setup key." }
+        if needsKey {
+            return manager.acceptsPairingCode ? "Enter the code or 64-character setup key."
+                : "This controller has no pairing code. Enter its 64-character setup key."
+        }
         if phase != .found, stage != .scanning, noControllerFound { return "Bring it nearby, then search again." }
         return nil
     }
@@ -285,14 +313,13 @@ struct ControllerSetupView: View {
             .frame(maxWidth: .infinity)
             .accessibilityIdentifier("setup.status")
         }
-        if hasSaved && (phase == .search || phase == .found) && !needsKey {
-        }
         if (phase == .search || phase == .found) && stage != .needsKey && connectedName == nil {
             if !hasSaved || pairAnotherController {
                 lanPairingCard
             } else {
                 reconnectCard
-                quietButton("Pair another controller") {
+                if !manager.otherControllers.isEmpty { otherControllersCard }
+                quietButton("Pair on home network instead") {
                     manager.cancel(); setupKey = ""; searched = false; pairAnotherController = true
                 }
                 .disabled(working)
@@ -327,7 +354,7 @@ struct ControllerSetupView: View {
         if phase != .done {
             quietButton("Open iPhone permissions", size: 12.5) { openIPhoneSettings() }
         } else {
-            quietButton("Replace controller") { startSearch() }
+            quietButton("Connect to another controller") { connectAnother() }
                 .accessibilityIdentifier("setup.replace")
         }
     }
@@ -349,6 +376,12 @@ struct ControllerSetupView: View {
         case .search:
             if stage == .scanning {
                 quietButton("Cancel") { cancelSetup() }
+            } else if hasSaved && !searched {
+                // A controller is saved: the big button finds a different one, after asking to keep or replace it.
+                SPARCActionButton(title: "Connect to another controller",
+                                  symbol: "plus", kind: .primary, height: 58, busy: working) { connectAnother() }
+                    .shadow(color: SPARCTheme.spark.opacity(0.3), radius: 15, y: 10)
+                    .accessibilityIdentifier("setup.scan")
             } else {
                 SPARCActionButton(title: searched ? "Search again" : "Search for controllers",
                                   symbol: "magnifyingglass", kind: .primary, height: 58, busy: working) { startSearch() }
@@ -466,10 +499,12 @@ struct ControllerSetupView: View {
 
     private var pairingPanel: some View {
         let entered = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canPair = entered.count == 64 || ControllerPairingCode.setupKey(for: entered) != nil
+        let takesCode = manager.acceptsPairingCode
+        let canPair = entered.count == 64 || (takesCode && ControllerPairingCode.setupKey(for: entered) != nil)
+        let label = takesCode ? "Pairing code or setup key" : "64-character setup key"
         return VStack(alignment: .leading, spacing: 0) {
-            Text("Pairing code or setup key").sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-            SecureField("Pairing code or setup key", text: $setupKey)
+            Text(label).sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.muted)
+            SecureField(label, text: $setupKey)
                 .sparcFont(18, weight: .semibold, design: .monospaced)
                 .multilineTextAlignment(.center)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -532,19 +567,19 @@ struct ControllerSetupView: View {
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 14) {
             if manager.controllerForSetup?.bluetoothPeripheralID != nil {
-                Label("Reconnect over Bluetooth", systemImage: "antenna.radiowaves.left.and.right").sparcFont(15, weight: .semibold)
-                Text("Saved controller: \(manager.controllerForSetup?.bluetoothName ?? "your Pi")")
+                Label("Reconnect to last controller", systemImage: "arrow.clockwise").sparcFont(15, weight: .semibold)
+                Text("\(manager.controllerForSetup?.bluetoothName ?? "Your Pi") · Bluetooth")
                     .sparcFont(13).foregroundStyle(SPARCTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("setup.savedName")
-                SPARCActionButton(title: "Connect over Bluetooth", symbol: "arrow.clockwise", kind: .tinted, height: 52, busy: working) {
+                SPARCActionButton(title: "Reconnect", symbol: "arrow.clockwise", kind: .tinted, height: 52, busy: working) {
                     focused = nil
                     startedHere = true
                     Task { await manager.reconnectSavedController() }
                 }
                 .accessibilityIdentifier("setup.connectBluetooth")
             } else {
-                Label("Reconnect your controller", systemImage: "network").sparcFont(15, weight: .semibold)
+                Label("Reconnect to last controller", systemImage: "network").sparcFont(15, weight: .semibold)
                 setupField("sparc.local or local IP", text: $host, field: .host)
                     .keyboardType(.URL).accessibilityIdentifier("setup.host")
                 SPARCActionButton(title: "Connect over home network", symbol: "network", kind: .tinted, height: 52, busy: working) {
@@ -562,7 +597,62 @@ struct ControllerSetupView: View {
         .sparcSurface(radius: 24)
     }
 
+    /// Controllers paired before and kept on this iPhone. Switching makes one the controller SPARC uses.
+    private var otherControllersCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Other saved controllers", systemImage: "rectangle.stack").sparcFont(15, weight: .semibold)
+            ForEach(manager.otherControllers, id: \.deviceID) { other in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(other.bluetoothName).sparcFont(15, weight: .semibold)
+                        Text(other.bluetoothPeripheralID != nil ? "Bluetooth" : "Home network")
+                            .sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+                    }
+                    Spacer(minLength: 8)
+                    Menu {
+                        Button("Remove from this iPhone", systemImage: "trash", role: .destructive) {
+                            manager.removeOtherController(other)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(SPARCTheme.muted)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("More for \(other.bluetoothName)")
+                    Button { switchTo(other) } label: {
+                        Text("Switch").sparcFont(14, weight: .bold).foregroundStyle(SPARCTheme.onSpark)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 38)
+                            .background(SPARCTheme.spark, in: Capsule())
+                    }
+                    .buttonStyle(SPARCPressStyle())
+                    .disabled(working)
+                    .accessibilityLabel("Switch to \(other.bluetoothName)")
+                    .accessibilityIdentifier("setup.switch.\(other.deviceID)")
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sparcSurface(radius: 24)
+    }
+
     // MARK: Actions
+
+    private func switchTo(_ other: PairedController) {
+        focused = nil
+        setupKey = ""; code = ""; stashedCode = ""
+        searched = false; codeOpen = false; pairAnotherController = false
+        manager.switchController(to: other)
+        guard manager.savedController?.deviceID == other.deviceID else { return }
+        store.clearControllerState()
+        startedHere = true
+        Task {
+            await manager.reconnectSavedController()
+            await store.refresh()
+        }
+    }
 
     private func startSearch() {
         focused = nil
@@ -594,6 +684,7 @@ struct ControllerSetupView: View {
 
     private func cancelSetup() {
         manager.cancel()
+        manager.keepsPreviousController = true
         setupKey = ""; code = ""; stashedCode = ""
         pairAnotherController = false
         codeOpen = false

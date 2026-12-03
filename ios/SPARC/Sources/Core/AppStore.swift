@@ -1300,24 +1300,30 @@ final class AppStore: ObservableObject {
         guard !busy else { return }
         do {
             try ControllerVault.shared.clear()
-            defaults.removeObject(forKey: historyCacheKey)
-            invalidateCacheWrites()
-            revision += 1; controllerName = nil; isReconnecting = false; userRefreshGeneration &+= 1
-            controllerReachable = false; failingSince = nil; lastSettingsRead = nil
-            lastSync = nil; controllerClockOffset = nil
-            teslaActivationWanted = nil; teslaApprovalWatchUntil = nil; lastTeslaAutoRefresh = nil
-            if !isDemo {
-                snapshot = .disconnected(now: now()); hasLiveTelemetry = false; isControllerTest = false
-                virtualCarEnabled = true; weekly = .default; today = nil; records = []
-                historySessions = []; historyWeek = nil; historyUpdatedAt = nil
-                historyNextCursor = nil; historyIsStale = true; historyMessage = nil
-                teslaHistory = nil; teslaHistoryIsStale = true; teslaHistoryMessage = nil
-                campaign = nil; campaignIsStale = true; chargingHabits = nil; chargingHabitsMessage = nil
-                developerState = nil; developerStateIsStale = true; control = nil; registeredClients = nil
-                connections = nil; connectionsIsStale = true; profileName = nil
-            }
-            errorMessage = nil; connectionMessage = nil
+            clearControllerState()
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    /// Drops everything read from the previous controller, after forgetting it or switching to another
+    /// saved one, so nothing from one box is shown as the other's.
+    func clearControllerState() {
+        defaults.removeObject(forKey: historyCacheKey)
+        invalidateCacheWrites()
+        revision += 1; controllerName = nil; isReconnecting = false; userRefreshGeneration &+= 1
+        controllerReachable = false; failingSince = nil; lastSettingsRead = nil
+        lastSync = nil; controllerClockOffset = nil
+        teslaActivationWanted = nil; teslaApprovalWatchUntil = nil; lastTeslaAutoRefresh = nil
+        if !isDemo {
+            snapshot = .disconnected(now: now()); hasLiveTelemetry = false; isControllerTest = false
+            virtualCarEnabled = true; weekly = .default; today = nil; records = []
+            historySessions = []; historyWeek = nil; historyUpdatedAt = nil
+            historyNextCursor = nil; historyIsStale = true; historyMessage = nil
+            teslaHistory = nil; teslaHistoryIsStale = true; teslaHistoryMessage = nil
+            campaign = nil; campaignIsStale = true; chargingHabits = nil; chargingHabitsMessage = nil
+            developerState = nil; developerStateIsStale = true; control = nil; registeredClients = nil
+            connections = nil; connectionsIsStale = true; profileName = nil
+        }
+        errorMessage = nil; connectionMessage = nil
     }
 
     // MARK: Profile

@@ -32,8 +32,8 @@ Port 8767 serves the Pi's own screen on loopback and is not an iPhone endpoint.
 On the iPhone:
 
 1. Open **Settings → Manage home controller**.
-2. Choose **Replace controller** if the connected screen is visible, or
-   **Search for controllers** from the connection screen.
+2. Choose **Connect to another controller**, then **Keep both** (switch back
+   any time under **Other saved controllers**) or **Replace** the saved one.
 3. Select the new `SPARC-XXXX` shown on the Pi 5. The original radio is labeled
    **Saved controller** when it appears in the list.
 4. Complete pairing, then choose **Use home controller**. The app saves the

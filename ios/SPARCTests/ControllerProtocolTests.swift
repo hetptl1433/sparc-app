@@ -237,6 +237,66 @@ final class ControllerProtocolTests: XCTestCase {
         XCTAssertFalse(manager.isWorking)
     }
 
+    private func secondController() -> PairedController {
+        PairedController(deviceID: "11111111-2222-4333-8444-555555555555", deviceName: "SPARC controller",
+                         host: "other.local", setupKey: String(repeating: "b2", count: 32))
+    }
+
+    @MainActor
+    func testPairingAnotherControllerKeepsThePreviousOneToSwitchBackTo() async throws {
+        let original = pairedController()
+        let other = secondController()
+        let storage = MemoryControllerCredentialStore(original)
+        let manager = ProvisioningManager(vault: storage, pairController: { _, _ in other })
+        await manager.pairOnLAN(host: "192.168.1.50", setupKey: other.setupKey)
+        XCTAssertEqual(manager.savedController, other)
+        XCTAssertEqual(try storage.load(), other)
+        XCTAssertEqual(manager.otherControllers, [original])
+        XCTAssertEqual(try storage.loadOthers(), [original])
+        XCTAssertTrue(manager.keepsPreviousController)
+    }
+
+    @MainActor
+    func testReplacingTheControllerDropsThePreviousOne() async throws {
+        let original = pairedController()
+        let other = secondController()
+        let storage = MemoryControllerCredentialStore(original)
+        let manager = ProvisioningManager(vault: storage, pairController: { _, _ in other })
+        manager.keepsPreviousController = false
+        await manager.pairOnLAN(host: "192.168.1.50", setupKey: other.setupKey)
+        XCTAssertEqual(manager.savedController, other)
+        XCTAssertEqual(manager.otherControllers, [])
+        XCTAssertEqual(try storage.loadOthers(), [])
+        XCTAssertTrue(manager.keepsPreviousController, "the next pairing asks again")
+    }
+
+    @MainActor
+    func testSwitchingMakesAKeptControllerTheActiveOneAndKeepsTheCurrent() async throws {
+        let original = pairedController()
+        let other = secondController()
+        let storage = MemoryControllerCredentialStore(original)
+        let manager = ProvisioningManager(vault: storage, pairController: { _, _ in other })
+        await manager.pairOnLAN(host: "192.168.1.50", setupKey: other.setupKey)
+        manager.switchController(to: original)
+        XCTAssertEqual(manager.savedController, original)
+        XCTAssertEqual(try storage.load(), original)
+        XCTAssertEqual(manager.otherControllers, [other])
+        XCTAssertEqual(try storage.loadOthers(), [other])
+        manager.removeOtherController(other)
+        XCTAssertEqual(manager.otherControllers, [])
+        XCTAssertEqual(try storage.load(), original, "removing a kept controller never touches the one in use")
+    }
+
+    @MainActor
+    func testReconnectingTheSameControllerDoesNotListItTwice() async throws {
+        let original = pairedController()
+        let storage = MemoryControllerCredentialStore(original)
+        let manager = ProvisioningManager(vault: storage, pairController: { _, _ in original })
+        await manager.pairOnLAN(host: "192.168.1.44", setupKey: original.setupKey)
+        XCTAssertEqual(manager.savedController, original)
+        XCTAssertEqual(manager.otherControllers, [])
+    }
+
     @MainActor
     func testSavedPairingIsRetainedIfKeychainWriteFails() async throws {
         let original = pairedController()
@@ -829,6 +889,16 @@ private final class MemoryControllerCredentialStore: ControllerCredentialStore, 
     func clear() throws {
         lock.lock(); defer { lock.unlock() }
         controller = nil
+    }
+    private var others: [PairedController] = []
+    func loadOthers() throws -> [PairedController] {
+        lock.lock(); defer { lock.unlock() }
+        return others
+    }
+    func saveOthers(_ controllers: [PairedController]) throws {
+        lock.lock(); defer { lock.unlock() }
+        if rejectWrites { throw ControllerConnectionError.unavailable("Unlock iPhone and retry.") }
+        others = controllers
     }
 }
 

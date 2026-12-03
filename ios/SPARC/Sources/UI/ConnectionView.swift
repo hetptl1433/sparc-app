@@ -1162,6 +1162,7 @@ struct ConnectionView: View {
                 if look != .none {
                     chargingProvider.padding(.top, 14)
                     nightNote.padding(.top, 14)
+                    if !store.isDemo, controller != nil { controllersCard.padding(.top, 12) }
                     options.padding(.top, 12)
                 }
             }
@@ -1429,6 +1430,66 @@ struct ConnectionView: View {
         }
     }
 
+    /// Every controller saved on this iPhone: the one in use, then the kept ones to switch to.
+    private var controllersCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Your controllers", systemImage: "rectangle.stack").sparcFont(15, weight: .semibold)
+            if let controller {
+                controllerLine(controller) {
+                    Text("In use").sparcFont(13, weight: .bold).foregroundStyle(SPARCTheme.spark)
+                        .padding(.horizontal, 12).frame(minHeight: 30)
+                        .background(SPARCTheme.spark.opacity(0.14), in: Capsule())
+                }
+            }
+            ForEach(manager.otherControllers, id: \.deviceID) { other in
+                controllerLine(other) {
+                    Menu {
+                        Button("Remove from this iPhone", systemImage: "trash", role: .destructive) {
+                            manager.removeOtherController(other)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(SPARCTheme.muted)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("More for \(other.bluetoothName)")
+                    Button { switchTo(other) } label: {
+                        Text("Switch").sparcFont(14, weight: .bold).foregroundStyle(SPARCTheme.onSpark)
+                            .padding(.horizontal, 16).frame(minHeight: 38)
+                            .background(SPARCTheme.spark, in: Capsule())
+                    }
+                    .buttonStyle(SPARCPressStyle())
+                    .disabled(working || store.busy)
+                    .accessibilityLabel("Switch to \(other.bluetoothName)")
+                    .accessibilityIdentifier("connection.switch.\(other.deviceID)")
+                }
+            }
+            if manager.otherControllers.isEmpty {
+                Text("Connect another controller and choose Keep both to switch between them here.")
+                    .sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sparcSurface(radius: 22)
+        .accessibilityIdentifier("connection.controllers")
+    }
+
+    private func controllerLine<Trailing: View>(_ item: PairedController,
+                                                @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.bluetoothName).sparcFont(15, weight: .semibold)
+                Text(item.bluetoothPeripheralID != nil ? "Bluetooth" : "Home network")
+                    .sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+    }
+
     private var optionDivider: some View { Rectangle().fill(Color(white: 0.11)).frame(height: 1) }
 
     private func optionRow(_ title: String, color: Color = .white, chevron: Bool = false) -> some View {
@@ -1460,6 +1521,24 @@ struct ConnectionView: View {
         if !store.isDemo, store.snapshot.state != .offline { await manager.refreshStatus() }
         guard !Task.isCancelled else { return }
         if store.isDemo || store.snapshot.state != .offline { toast(message) }
+    }
+
+    /// Makes a kept controller the one SPARC uses. Nothing from the previous box stays on screen.
+    private func switchTo(_ other: PairedController) {
+        actionError = nil
+        manager.switchController(to: other)
+        guard manager.savedController?.deviceID == other.deviceID else {
+            actionError = manager.errorMessage ?? "Couldn't switch controllers. Try again."
+            return
+        }
+        store.clearControllerState()
+        toast("Switched to \(other.bluetoothName)")
+        Task {
+            working = true
+            defer { working = false }
+            await manager.reconnectSavedController()
+            await store.refresh()
+        }
     }
 
     private func forget() {

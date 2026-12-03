@@ -137,6 +137,14 @@ final class ControllerExchangeGate {
     @Published private(set) var statusWorking = false
     @Published private(set) var statusError: String?
     @Published private(set) var wifiNotice: String?
+    /// Controllers paired before, kept on this iPhone to switch back to. Only `savedController` is ever used.
+    @Published private(set) var otherControllers: [PairedController] = []
+    /// Whether the controller being set up accepts a short pairing code. Without one, only its 64-character
+    /// setup key works, and the Pi does not answer a request sealed with anything else.
+    @Published private(set) var acceptsPairingCode = false
+    /// Set by the owner before connecting another controller: true keeps the current one to switch back to,
+    /// false replaces it. Back to true after each pairing.
+    var keepsPreviousController = true
     var controllerForSetup: PairedController? { pendingController ?? savedController }
     /// Copying an SD card does not copy its radio. Names alone must never
     /// identify the saved controller while both original and replacement run.
@@ -199,6 +207,7 @@ final class ControllerExchangeGate {
         self.pairController = pairController ?? { host, key in try await LocalControllerClient(vault: vault).pair(host: host, setupKey: key) }
         super.init()
         do { savedController = try vault.load() } catch { errorMessage = error.localizedDescription }
+        otherControllers = ((try? vault.loadOthers()) ?? []).filter { $0.deviceID != savedController?.deviceID }
     }
     /// Record the owner's setup intent before Core Bluetooth can call back.
     /// Runtime polling must not replace this intent with an old saved peripheral.
@@ -247,6 +256,7 @@ final class ControllerExchangeGate {
         if let old = peripheral, old.identifier != candidate.identifier { central?.cancelPeripheralConnection(old) }
         peripheral = candidate; candidate.delegate = self; connectedDeviceName = device.name
         info = nil; codec = nil; infoCharacteristic = nil; writeCharacteristic = nil; notifyCharacteristic = nil
+        acceptsPairingCode = false
         receiveBuffer = ControllerNotificationStream()
         stage = .connecting; statusMessage = "Connecting to \(device.name)…"
         central?.connect(candidate)
@@ -258,9 +268,15 @@ final class ControllerExchangeGate {
     }
     func pair(setupKey: String) async {
         guard stage == .needsKey, let info, !isWorking else { return }
+        let entered = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The Pi silently ignores a request sealed with the wrong key, so sending a short code to a
+        // controller that has none would only wait for a reply that never comes.
+        if ControllerPairingCode.setupKey(for: entered) != nil, !info.capabilities.contains("pairing-code") {
+            errorMessage = ControllerPairingCode.notOffered
+            return
+        }
         let attempt = generation; isWorking = true; errorMessage = nil
         defer { if generation == attempt { isWorking = false } }
-        let entered = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let setupKey = ControllerPairingCode.setupKey(for: entered) ?? entered
         do {
             codec = try ControllerWireCodec(setupKey: setupKey, info: info, client: .current)
@@ -280,7 +296,18 @@ final class ControllerExchangeGate {
             try Task.checkCancellation()
             guard generation == attempt else { return }
             try saveVerified(paired)
-        } catch { guard generation == attempt else { return }; if Task.isCancelled || error is CancellationError { cancel(); return }; pendingController = nil; codec = nil; errorMessage = error.localizedDescription; stage = peripheral == nil ? .idle : .needsKey }
+        } catch {
+            guard generation == attempt else { return }
+            if Task.isCancelled || error is CancellationError { cancel(); return }
+            pendingController = nil; codec = nil
+            // No reply to `pair` almost always means the code or key was wrong: the Pi drops what it can't open.
+            if case .timeout? = error as? ControllerConnectionError {
+                errorMessage = "No answer from the controller. The code or setup key is probably wrong. Check it and try again."
+            } else {
+                errorMessage = error.localizedDescription
+            }
+            stage = peripheral == nil ? .idle : .needsKey
+        }
     }
     func refreshStatus() async {
         guard let paired = bluetoothController, !statusWorking else { return }
@@ -376,13 +403,52 @@ final class ControllerExchangeGate {
         try saveVerified(paired)
     }
     private func saveVerified(_ paired: PairedController) throws {
+        let previous = savedController
+        var others = otherControllers.filter { $0.deviceID != paired.deviceID }
+        if keepsPreviousController, let previous, previous.deviceID != paired.deviceID {
+            others.insert(previous, at: 0)
+        }
         try vault.save(paired); savedController = paired; pendingController = nil
+        keepsPreviousController = true
+        if others != otherControllers {
+            // The new pairing is already saved; a failure here only loses the list to switch back to.
+            try? vault.saveOthers(others)
+            otherControllers = others
+        }
         isChoosingController = false
         if paired.bluetoothPeripheralID == nil { stopBluetooth() }
         stage = .ready
         statusMessage = paired.bluetoothPeripheralID == nil
             ? "Connected securely over your home network. Schedules can now be saved to your controller."
             : "Connected securely over Bluetooth. Schedules and controls communicate directly with your nearby controller."
+    }
+
+    /// Makes a kept controller the one SPARC uses. The current one is kept to switch back to.
+    /// Nothing is sent to either Pi; the app reconnects to the chosen one like it does at launch.
+    func switchController(to chosen: PairedController) {
+        guard let index = otherControllers.firstIndex(where: { $0.deviceID == chosen.deviceID }) else { return }
+        cancel()
+        var others = otherControllers
+        others.remove(at: index)
+        if let current = savedController { others.insert(current, at: 0) }
+        do {
+            try vault.save(chosen)
+            try vault.saveOthers(others)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        savedController = chosen; otherControllers = others
+        controllerStatus = nil; wifiNetworks = []; statusError = nil; wifiNotice = nil
+        statusMessage = "Switched to \(chosen.bluetoothName). It reconnects when it's nearby."
+        holdSavedLink()
+    }
+
+    /// Removes a kept controller from this iPhone. The controller in use is never touched here.
+    func removeOtherController(_ controller: PairedController) {
+        let others = otherControllers.filter { $0.deviceID != controller.deviceID }
+        do { try vault.saveOthers(others); otherControllers = others }
+        catch { errorMessage = error.localizedDescription }
     }
 
     func reconnectSavedController() async {
@@ -824,16 +890,20 @@ final class ControllerExchangeGate {
             } catch { connectionFailed(error) }
         } else {
             stage = .needsKey
+            acceptsPairingCode = info?.capabilities.contains("pairing-code") == true
+            let keyMessage = acceptsPairingCode
+                ? "Enter this controller’s pairing code or its 64-character setup key."
+                : "This controller has no pairing code. Enter its 64-character setup key."
             #if DEBUG
-            if info?.capabilities.contains("pairing-code") == true {
+            if acceptsPairingCode {
                 // Connect without typing; the code field appears only if this fails.
                 statusMessage = "Connecting to your controller…"
                 Task { await pair(setupKey: ControllerPairingCode.default) }
             } else {
-                statusMessage = "Enter the setup key from this controller’s label or setup terminal."
+                statusMessage = keyMessage
             }
             #else
-            statusMessage = "Enter the setup key from this controller’s label or setup terminal."
+            statusMessage = keyMessage
             #endif
         }
     }

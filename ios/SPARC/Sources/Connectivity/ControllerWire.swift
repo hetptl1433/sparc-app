@@ -116,6 +116,8 @@ enum ControllerPairingCode {
     #if DEBUG
     static let `default` = "0000"
     #endif
+    /// Shown when a short code is entered for a controller that doesn't offer one.
+    static let notOffered = "This controller has no pairing code. Enter its 64-character setup key instead."
     /// Matches the controller's pairing_code_key, giving a key ControllerWireCodec accepts.
     static func setupKey(for code: String) -> String? {
         guard (4...8).contains(code.utf8.count), code.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }

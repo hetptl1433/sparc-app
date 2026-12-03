@@ -18,37 +18,74 @@ struct PairedController: Codable, Equatable, Sendable {
 }
 
 protocol ControllerCredentialStore: Sendable {
+    /// The controller the app uses now.
     func load() throws -> PairedController?
     func save(_ controller: PairedController) throws
     func clear() throws
+    /// Other controllers kept on this iPhone to switch back to. Never used for controls.
+    func loadOthers() throws -> [PairedController]
+    func saveOthers(_ controllers: [PairedController]) throws
+}
+
+extension ControllerCredentialStore {
+    /// Stores that keep only one controller have nothing to switch to.
+    func loadOthers() throws -> [PairedController] { [] }
+    func saveOthers(_ controllers: [PairedController]) throws {}
 }
 
 /// The pairing credential stays on this device and is unavailable while it is locked.
+/// The controller in use keeps its original Keychain item, so everything that reads it is unchanged;
+/// controllers kept to switch to live in a second item.
 final class ControllerVault: ControllerCredentialStore, @unchecked Sendable {
     static let shared = ControllerVault()
     private let lock = NSLock()
     private let service = "app.sparc.controller"
-    private var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "paired-controller-v1"] }
+    private static let activeAccount = "paired-controller-v1"
+    private static let othersAccount = "other-controllers-v1"
+    private func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
     func load() throws -> PairedController? {
         lock.lock(); defer { lock.unlock() }
-        var q = query; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw ControllerConnectionError.unavailable("Unlock your iPhone to access the paired controller.") }
+        guard let data = try read(Self.activeAccount) else { return nil }
         return try JSONDecoder().decode(PairedController.self, from: data)
     }
     func save(_ controller: PairedController) throws {
         lock.lock(); defer { lock.unlock() }
-        let data = try JSONEncoder().encode(controller)
-        let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound { status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) }
-        guard status == errSecSuccess else { throw ControllerConnectionError.unavailable("The pairing could not be saved securely. Unlock your iPhone and retry.") }
+        try write(JSONEncoder().encode(controller), account: Self.activeAccount)
     }
     func clear() throws {
         lock.lock(); defer { lock.unlock() }
-        let status = SecItemDelete(query as CFDictionary)
+        try delete(Self.activeAccount)
+    }
+    func loadOthers() throws -> [PairedController] {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = try read(Self.othersAccount) else { return [] }
+        return try JSONDecoder().decode([PairedController].self, from: data)
+    }
+    func saveOthers(_ controllers: [PairedController]) throws {
+        lock.lock(); defer { lock.unlock() }
+        if controllers.isEmpty { try delete(Self.othersAccount) }
+        else { try write(JSONEncoder().encode(controllers), account: Self.othersAccount) }
+    }
+
+    private func read(_ account: String) throws -> Data? {
+        var q = query(account); q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw ControllerConnectionError.unavailable("Unlock your iPhone to access the paired controller.") }
+        return data
+    }
+    private func write(_ data: Data, account: String) throws {
+        let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let q = query(account)
+        var status = SecItemUpdate(q as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound { status = SecItemAdd(q.merging(attributes) { _, new in new } as CFDictionary, nil) }
+        guard status == errSecSuccess else { throw ControllerConnectionError.unavailable("The pairing could not be saved securely. Unlock your iPhone and retry.") }
+    }
+    private func delete(_ account: String) throws {
+        let status = SecItemDelete(query(account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw ControllerConnectionError.unavailable("The saved pairing could not be removed.") }
     }
 }
