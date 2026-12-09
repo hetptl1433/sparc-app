@@ -21,6 +21,24 @@ struct ControllerStatus: Equatable, Sendable {
         let ssid: String?
         /// The Pi accepts a new network while it is offline, or in the first ten minutes after it starts.
         let canSetUp: Bool
+
+        /// The box takes a new network while it is offline, or for this long after it starts.
+        static let setupWindow: TimeInterval = 600
+
+        /// Whether the box still needs a Wi-Fi network. Boxes before December 2026 call a box with no Wi-Fi in
+        /// reach connected, so the app doesn't take "connected" alone: a box on Wi-Fi names its network, and a
+        /// box on the internet keeps its clock right.
+        func needsNetwork(clockOffset: TimeInterval?) -> Bool { !connected || ssid == nil || clockOffset != nil }
+
+        /// Whether the box is on this network now.
+        func isOn(_ network: String) -> Bool { connected && ssid == network }
+
+        /// How long setup stays open, when only the ten minutes after the box started keep it open (the box
+        /// believes it is online). Nil when setup is closed, or open for as long as the box stays offline.
+        func setupClosesIn(uptimeSeconds: Int) -> TimeInterval? {
+            guard canSetUp, connected else { return nil }
+            return max(0, Self.setupWindow - TimeInterval(uptimeSeconds))
+        }
     }
     let uptimeSeconds: Int
     let temperatureC: Double?
@@ -79,7 +97,7 @@ final class ControllerExchangeGate {
     func acquire() async throws {
         try Task.checkCancellation()
         if !occupied { occupied = true; return }
-        guard waiters.count < limit else { throw ControllerConnectionError.unavailable("The controller is busy. Wait for the current requests to finish.") }
+        guard waiters.count < limit else { throw ControllerConnectionError.unavailable("Your SPARC box is busy. Wait for the current requests to finish.") }
         let id = UUID()
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -127,7 +145,7 @@ final class ControllerExchangeGate {
     @Published private(set) var devices: [DiscoveredController] = []
     @Published private(set) var stage: ProvisioningStage = .idle
     @Published var errorMessage: String?
-    @Published private(set) var statusMessage = "Connect your controller to your home network, or scan nearby using Bluetooth."
+    @Published private(set) var statusMessage = "Connect your SPARC box to your home network, or scan nearby using Bluetooth."
     @Published private(set) var connectedDeviceName: String?
     @Published private(set) var savedController: PairedController?
     @Published private(set) var pendingController: PairedController?
@@ -137,6 +155,20 @@ final class ControllerExchangeGate {
     @Published private(set) var statusWorking = false
     @Published private(set) var statusError: String?
     @Published private(set) var wifiNotice: String?
+    /// The notice reports a failure (shown as an error), not progress.
+    @Published private(set) var wifiNoticeIsError = false
+    /// A Wi-Fi scan or join is on its way. Separate from status reads, so a background status read never
+    /// blocks or silently drops the owner's tap.
+    @Published private(set) var wifiBusy = false
+    /// When the box stops taking Wi-Fi changes, when only its first ten minutes keep setup open.
+    @Published private(set) var wifiSetupClosesAt: Date?
+    /// How the last Wi-Fi join ended, for a success or error haptic.
+    struct WiFiJoinOutcome: Equatable { let attempt: Int; let joined: Bool }
+    @Published private(set) var wifiJoinOutcome: WiFiJoinOutcome?
+    private func finishJoin(_ joined: Bool) -> Bool {
+        wifiJoinOutcome = WiFiJoinOutcome(attempt: (wifiJoinOutcome?.attempt ?? 0) + 1, joined: joined)
+        return joined
+    }
     /// Controllers paired before, kept on this iPhone to switch back to. Only `savedController` is ever used.
     @Published private(set) var otherControllers: [PairedController] = []
     /// Whether the controller being set up accepts a short pairing code. Without one, only its 64-character
@@ -211,13 +243,75 @@ final class ControllerExchangeGate {
         do { savedController = try vault.load() } catch { errorMessage = error.localizedDescription }
         otherControllers = ((try? vault.loadOthers()) ?? []).filter { $0.deviceID != savedController?.deviceID }
     }
+    #if DEBUG
+    /// The simulator has no Bluetooth: `--fake-box` stands in a paired box that answers status and Wi-Fi.
+    /// With `nearby`, the box isn't paired yet: a scan finds it and it pairs with `code` (0000 unless told otherwise).
+    private var fakeBox: FakeBluetoothBox?
+    private var fakeBoxNearby = false
+    private var fakeBoxCode = ControllerPairingCode.default
+    private static let fakeBoxPeripheral = UUID(uuidString: "FA4E0B0C-0000-4000-8000-0000000000FA")!
+    private static var fakePairedBox: PairedController {
+        PairedController(deviceID: "fa4e0b0c-5a2c-4d1e-9a7b-0c1d2e3f4a5b", deviceName: "SPARC", host: "sparc.local",
+                         setupKey: String(repeating: "0", count: 64), bluetoothPeripheralID: "FAKE-BOX")
+    }
+    func useFakeBox(wifi: String, nearby: Bool = false, code: String? = nil) {
+        fakeBox = FakeBluetoothBox(mode: wifi)
+        fakeBoxNearby = nearby
+        if let code { fakeBoxCode = code }
+        savedController = nearby ? nil : Self.fakePairedBox
+        otherControllers = []
+    }
+    private func fakeScan() {
+        stage = .scanning; statusMessage = "Looking for nearby SPARC controllers…"
+        let attempt = generation
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled, self.generation == attempt, self.stage == .scanning else { return }
+            if self.fakeBoxNearby {
+                self.devices = [DiscoveredController(id: Self.fakeBoxPeripheral, name: "SPARC-FA4E", rssi: -48)]
+            }
+            try? await Task.sleep(nanoseconds: 13_000_000_000)
+            guard !Task.isCancelled, self.generation == attempt else { return }
+            self.finishScanning()
+        }
+    }
+    private func fakeConnect(_ device: DiscoveredController) {
+        generation &+= 1; timeoutTask?.cancel(); wantsScan = false; errorMessage = nil; isWorking = false
+        connectedDeviceName = device.name; acceptsPairingCode = false
+        stage = .connecting; statusMessage = "Connecting to \(device.name)…"
+        let attempt = generation
+        Task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard generation == attempt, stage == .connecting else { return }
+            // As a real box: offers a pairing code, and the default one is tried first.
+            stage = .needsKey; acceptsPairingCode = true
+            statusMessage = "Connecting to your SPARC box…"
+            await pair(setupKey: ControllerPairingCode.default, automatic: true)
+        }
+    }
+    private func fakePair(_ entered: String, automatic: Bool) async {
+        let attempt = generation; isWorking = true; errorMessage = nil
+        defer { if generation == attempt { isWorking = false } }
+        try? await Task.sleep(nanoseconds: automatic ? 800_000_000 : 1_500_000_000)
+        guard generation == attempt, stage == .needsKey else { return }
+        if entered == fakeBoxCode {
+            fakeBoxNearby = false
+            try? saveVerified(Self.fakePairedBox)
+        } else if automatic {
+            statusMessage = "Enter this controller’s pairing code or its 64-character setup key."
+        } else {
+            errorMessage = "No answer from your SPARC box. The code or setup key is probably wrong. Check it and try again."
+        }
+    }
+    #endif
+
     /// Record the owner's setup intent before Core Bluetooth can call back.
     /// Runtime polling must not replace this intent with an old saved peripheral.
     func prepareForBluetoothSetup() {
         cancel(); errorMessage = nil; devices = []; peripherals = [:]; wantsScan = true
         isChoosingController = true
         stage = .scanning
-        statusMessage = "Preparing to find your nearby controller…"
+        statusMessage = "Preparing to find your SPARC box…"
     }
     private func makeCentral() -> CBCentralManager {
         CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier])
@@ -230,6 +324,9 @@ final class ControllerExchangeGate {
     }
     func startScan() {
         prepareForBluetoothSetup()
+        #if DEBUG
+        if fakeBox != nil { fakeScan(); return }
+        #endif
         if central == nil { central = makeCentral() }
         else if central?.state == .poweredOn { beginScan() }
         else { explainBluetoothState() }
@@ -248,9 +345,12 @@ final class ControllerExchangeGate {
     func finishScanning() {
         guard stage == .scanning else { return }
         central?.stopScan(); stage = .idle; wantsScan = false
-        statusMessage = devices.isEmpty ? "No controller found. Bring it nearby and open its setup window, then scan again." : "Choose your controller below."
+        statusMessage = devices.isEmpty ? "No SPARC box found. Bring it nearby and open its setup window, then scan again." : "Choose your SPARC box below."
     }
     func connect(_ device: DiscoveredController) {
+        #if DEBUG
+        if fakeBox != nil, device.id == Self.fakeBoxPeripheral { fakeConnect(device); return }
+        #endif
         guard let candidate = peripherals[device.id], central?.state == .poweredOn else { return }
         exchangeGate.cancelQueued()
         generation &+= 1; failConnectionWaiters(ControllerConnectionError.cancelled); failPending(ControllerConnectionError.cancelled); pendingController = nil; isWorking = false
@@ -271,6 +371,12 @@ final class ControllerExchangeGate {
     /// `automatic`: the app is trying the default code by itself. A wrong code just shows the code field, with no
     /// error about a code nobody typed.
     func pair(setupKey: String, automatic: Bool = false) async {
+        #if DEBUG
+        if fakeBox != nil, peripheral == nil, stage == .needsKey, !isWorking {
+            await fakePair(setupKey.trimmingCharacters(in: .whitespacesAndNewlines), automatic: automatic)
+            return
+        }
+        #endif
         guard stage == .needsKey, let info, !isWorking else { return }
         let entered = setupKey.trimmingCharacters(in: .whitespacesAndNewlines)
         // The Pi silently ignores a request sealed with the wrong key, so sending a short code to a
@@ -309,7 +415,7 @@ final class ControllerExchangeGate {
                 errorMessage = nil
                 statusMessage = "Enter this controller’s pairing code or its 64-character setup key."
             } else if case .timeout? = error as? ControllerConnectionError {
-                errorMessage = "No answer from the controller. The code or setup key is probably wrong. Check it and try again."
+                errorMessage = "No answer from your SPARC box. The code or setup key is probably wrong. Check it and try again."
             } else {
                 errorMessage = error.localizedDescription
             }
@@ -324,6 +430,7 @@ final class ControllerExchangeGate {
             let body = try await routedExchange(controller: paired, operation: "status", body: [:], timeout: 15)
             guard let status = ControllerStatus(body) else { throw ControllerConnectionError.invalidMessage }
             controllerStatus = status
+            wifiSetupClosesAt = status.wifi?.setupClosesIn(uptimeSeconds: status.uptimeSeconds).map { Date().addingTimeInterval($0) }
             statusError = nil
         } catch {
             guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
@@ -331,43 +438,105 @@ final class ControllerExchangeGate {
         }
     }
 
+    /// A screen starting fresh (a new join sheet, or after a confirmed join) drops the last Wi-Fi message.
+    func clearWiFiNotice() {
+        guard !wifiBusy else { return }
+        setWiFiNotice(nil)
+    }
+
+    private func setWiFiNotice(_ text: String?, error: Bool = false) {
+        wifiNotice = text; wifiNoticeIsError = error && text != nil
+    }
+
+    /// A scan or join waits for a status read already on its way (at most 20 s) instead of being dropped:
+    /// the screen reads status when it opens, and a tap at that moment must still work.
+    private func waitForStatusRead() async {
+        for _ in 0..<100 where statusWorking { try? await Task.sleep(nanoseconds: 200_000_000) }
+    }
+
     func scanWiFi() async {
-        guard let paired = bluetoothController, !statusWorking else { return }
-        statusWorking = true
-        defer { statusWorking = false }
-        wifiNotice = nil
+        guard let paired = bluetoothController, !wifiBusy else { return }
+        wifiBusy = true
+        defer { wifiBusy = false }
+        await waitForStatusRead()
+        setWiFiNotice(nil)
         do {
-            let body = try await routedExchange(controller: paired, operation: "wifi.scan", body: [:], timeout: 30)
+            // The box reads its network state (up to 10 s) and then scans (up to 20 s) before it answers.
+            let body = try await routedExchange(controller: paired, operation: "wifi.scan", body: [:], timeout: 45)
             wifiNetworks = ControllerWiFiNetwork.list(body)
-            if wifiNetworks.isEmpty { wifiNotice = "Your Pi didn't find a password-protected network nearby. Enter the name below." }
+            if wifiNetworks.isEmpty {
+                setWiFiNotice("No networks found. Scan again, or tap Other… to type one.")
+            }
         } catch {
             guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
-            wifiNotice = error.localizedDescription
+            setWiFiNotice(error.localizedDescription, error: true)
+            // Setup may have closed (the box's ten minutes ran out): read status so the screen can say what to do.
+            await refreshStatus()
         }
     }
 
-    /// Sends the network over Bluetooth. If joining fails, the Pi returns to its previous network.
+    /// Sends the network over Bluetooth. If joining fails, the box goes back to its previous network.
+    /// The box joins Wi-Fi on the same radio it uses for Bluetooth, so the link can drop while it joins and its
+    /// answer is lost even when it joined. Then the app asks the box which network it is on before saying anything.
     @discardableResult
     func configureWiFi(ssid: String, password: String) async -> Bool {
-        guard let paired = bluetoothController, !statusWorking else { return false }
+        guard let paired = bluetoothController, !wifiBusy else { return false }
         do { try ControllerWiFiCredentials.validate(ssid: ssid, password: password) }
-        catch { wifiNotice = error.localizedDescription; return false }
-        statusWorking = true
-        wifiNotice = "Your Pi is joining \(ssid). This can take up to a minute."
+        catch { setWiFiNotice(error.localizedDescription, error: true); return false }
+        wifiBusy = true
+        defer { wifiBusy = false }
+        await waitForStatusRead()
+        setWiFiNotice("Joining \(ssid)…")
         do {
             let body = try await routedExchange(controller: paired, operation: "wifi.provision",
                                                 body: ["ssid": .string(ssid), "password": .string(password)], timeout: 75)
             guard body["connected"] == .bool(true) else { throw ControllerConnectionError.invalidMessage }
-            wifiNetworks = []
-            wifiNotice = "Your Pi joined \(ssid)."
-            statusWorking = false
-            await refreshStatus()
-            return true
+            return await joined(ssid)
         } catch {
-            statusWorking = false
-            wifiNotice = error.localizedDescription
-            return false
+            if Self.wifiJoinMayHaveWorked(error) {
+                setWiFiNotice("Still joining \(ssid)…")
+                // The box may still be joining (up to a minute), and it answers this phone in order.
+                for _ in 0..<9 {
+                    try? await Task.sleep(nanoseconds: 8_000_000_000)
+                    await refreshStatus()
+                    if controllerStatus?.wifi?.isOn(ssid) == true { return await joined(ssid) }
+                }
+            } else {
+                await refreshStatus()
+                if controllerStatus?.wifi?.isOn(ssid) == true { return await joined(ssid) }
+            }
+            setWiFiNotice(Self.wifiJoinFailure(error, setupClosed: controllerStatus?.wifi?.canSetUp == false), error: true)
+            return finishJoin(false)
         }
+    }
+
+    private func joined(_ ssid: String) async -> Bool {
+        wifiNetworks = []
+        setWiFiNotice("Joined \(ssid).")
+        await refreshStatus()
+        return finishJoin(true)
+    }
+
+    /// The box answered with a reason (or nothing was sent): it did not join. Any other failure is a lost
+    /// Bluetooth link or a late answer, after which the box may well be on the new network.
+    nonisolated static func wifiJoinMayHaveWorked(_ error: Error) -> Bool {
+        switch error as? ControllerConnectionError {
+        case .unavailable?, .cancelled?, .invalidKey?, .notPaired?: return false
+        default: return true
+        }
+    }
+
+    /// What to tell the owner when the box didn't join, with the usual real-world reasons.
+    nonisolated static func wifiJoinFailure(_ error: Error, setupClosed: Bool) -> String {
+        if setupClosed {
+            return "Your SPARC box stopped taking Wi-Fi changes. Restart it to try again."
+        }
+        guard case .unavailable(let reason)? = error as? ControllerConnectionError else {
+            return "Your SPARC box didn't confirm it joined. Move closer and try again."
+        }
+        // Anything else the box (or this phone, before sending) said is already the reason and its fix.
+        guard reason.localizedCaseInsensitiveContains("could not join") else { return reason }
+        return "Couldn't join. Check the password. Your SPARC box needs a 2.4 GHz network with WPA2."
     }
     /// First-time LAN setup needs only a local address and the owner's private key.
     /// The transport authenticates pair + ping before this method can persist anything.
@@ -376,7 +545,7 @@ final class ControllerExchangeGate {
         cancel()
         let attempt = generation; isWorking = true; stage = .connecting
         defer { if generation == attempt { isWorking = false } }
-        errorMessage = nil; statusMessage = "Verifying your controller's private setup key over the home network…"
+        errorMessage = nil; statusMessage = "Verifying your SPARC box's private setup key over the home network…"
         do {
             _ = try ControllerAddress.url(host: host, port: 8766, path: "/v1/info")
             let paired = try await pairController(host, setupKey)
@@ -387,17 +556,17 @@ final class ControllerExchangeGate {
             guard generation == attempt else { return }
             if Task.isCancelled || error is CancellationError { cancel(); return }
             stage = .idle; errorMessage = error.localizedDescription
-            statusMessage = "Use the same home network and open the controller's setup window, then retry."
+            statusMessage = "Use the same home network and open your SPARC box's setup window, then retry."
         }
     }
     func connectOnLAN(host: String) async {
         guard !isWorking, controllerForSetup != nil else { return }
         let attempt = generation; isWorking = true
         defer { if generation == attempt { isWorking = false } }
-        errorMessage = nil; statusMessage = "Verifying the controller on your home network…"
+        errorMessage = nil; statusMessage = "Verifying your SPARC box on your home network…"
         do {
             try await verifyLAN(host: host, attempt: attempt)
-        } catch { guard generation == attempt else { return }; if Task.isCancelled || error is CancellationError { cancel(); return }; stage = .paired; errorMessage = error.localizedDescription; statusMessage = "Use the same home network as your controller. You can retry with its private IP address." }
+        } catch { guard generation == attempt else { return }; if Task.isCancelled || error is CancellationError { cancel(); return }; stage = .paired; errorMessage = error.localizedDescription; statusMessage = "Use the same home network as your SPARC box. You can retry with its private IP address." }
     }
     private func verifyLAN(host: String, attempt: UInt64) async throws {
         guard var paired = controllerForSetup else { throw ControllerConnectionError.notPaired }
@@ -427,8 +596,8 @@ final class ControllerExchangeGate {
         if paired.bluetoothPeripheralID == nil { stopBluetooth() }
         stage = .ready
         statusMessage = paired.bluetoothPeripheralID == nil
-            ? "Connected securely over your home network. Schedules can now be saved to your controller."
-            : "Connected securely over Bluetooth. Schedules and controls communicate directly with your nearby controller."
+            ? "Connected securely over your home network. Schedules can now be saved to your SPARC box."
+            : "Connected securely over Bluetooth. Schedules and controls communicate directly with your SPARC box."
     }
 
     /// Makes a kept controller the one SPARC uses. The current one is kept to switch back to.
@@ -447,7 +616,7 @@ final class ControllerExchangeGate {
             return
         }
         savedController = chosen; otherControllers = others
-        controllerStatus = nil; wifiNetworks = []; statusError = nil; wifiNotice = nil
+        controllerStatus = nil; wifiNetworks = []; statusError = nil; wifiNotice = nil; wifiNoticeIsError = false; wifiSetupClosesAt = nil
         statusMessage = "Switched to \(chosen.bluetoothName). It reconnects when it's nearby."
         holdSavedLink()
     }
@@ -475,7 +644,7 @@ final class ControllerExchangeGate {
                 throw ControllerConnectionError.invalidMessage
             }
             stage = .ready
-            statusMessage = "Your Bluetooth controller is connected."
+            statusMessage = "Your SPARC box is connected."
         } catch {
             guard generation == attempt else { return }
             if Task.isCancelled || error is CancellationError { cancel(); return }
@@ -500,9 +669,12 @@ final class ControllerExchangeGate {
     /// Joining Wi-Fi can take the Pi up to a minute, so callers choose how long to wait.
     private func routedExchange(controller: PairedController, operation: String,
                                 body: [String: WireValue], timeout: UInt64) async throws -> [String: WireValue] {
+        #if DEBUG
+        if let fakeBox { return try await fakeBox.answer(operation, body) }
+        #endif
         // The gate drops canceled queued callers. An active exchange belongs to
         // this app-wide session, so navigation/scene cancellation cannot drop BLE.
-        try await exchangeGate.perform { [self] in
+        return try await exchangeGate.perform { [self] in
             try await sessionExchange(controller: controller, operation: operation, body: body, timeout: timeout)
         }
     }
@@ -512,11 +684,11 @@ final class ControllerExchangeGate {
         // Covers every automatic path: the app-wide refresh loop, screen refreshes,
         // history, Status and Wi-Fi all reach the radio through here.
         guard !isChoosingController else {
-            throw ControllerConnectionError.unavailable("Finish choosing your controller in Settings, or cancel the search, then try again.")
+            throw ControllerConnectionError.unavailable("Finish choosing your SPARC box in Settings, or cancel the search, then try again.")
         }
         guard !wantsScan, (stage == .idle || stage == .ready),
               !isWorking, pending == nil, connectionWaiter == nil, challengeWaiter == nil else {
-            throw ControllerConnectionError.unavailable("The Bluetooth controller is busy. Wait for the current request to finish.")
+            throw ControllerConnectionError.unavailable("Your SPARC box is busy. Wait for the current request to finish.")
         }
         guard let identifier = controller.bluetoothPeripheralID, UUID(uuidString: identifier) != nil else {
             throw ControllerConnectionError.invalidMessage
@@ -551,7 +723,7 @@ final class ControllerExchangeGate {
         connectionAttemptID = attemptID
         reconnectCandidate = controller
         stage = .connecting
-        statusMessage = "Reconnecting to your Bluetooth controller…"
+        statusMessage = "Reconnecting to your SPARC box…"
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 connectionWaiter = continuation
@@ -668,7 +840,7 @@ final class ControllerExchangeGate {
         // again, unless a new search has started or the pairing was removed by then.
         if let stopping, isSavedBluetooth(stopping) { reholdAfterDisconnect = stopping.identifier }
         stage = .idle
-        statusMessage = savedController == nil ? "Connect your controller to your home network, or scan nearby using Bluetooth." : "Your saved pairing is available. Reconnect nearby over Bluetooth or use your saved home-network connection."
+        statusMessage = savedController == nil ? "Connect your SPARC box to your home network, or scan nearby using Bluetooth." : "Your saved pairing is available. Reconnect nearby over Bluetooth or use your saved home-network connection."
     }
     private func stopBluetooth() {
         holdingLink = false; reholdAfterDisconnect = nil
@@ -699,13 +871,13 @@ final class ControllerExchangeGate {
         cancel()
         do {
             try vault.clear(); savedController = nil; statusMessage = "Pairing removed from this iPhone."
-            controllerStatus = nil; wifiNetworks = []; statusError = nil; wifiNotice = nil
+            controllerStatus = nil; wifiNetworks = []; statusError = nil; wifiNotice = nil; wifiNoticeIsError = false; wifiSetupClosesAt = nil
         }
         catch { errorMessage = error.localizedDescription }
     }
     private func exchange(operation: String, body: [String: WireValue] = [:], timeout: UInt64 = 15) async throws -> ControllerWireResponse {
         guard pending == nil, let codec, let info, let peripheral, let characteristic = writeCharacteristic,
-              notifyCharacteristic?.isNotifying == true else { throw ControllerConnectionError.unavailable("Reconnect the controller over Bluetooth before continuing setup.") }
+              notifyCharacteristic?.isNotifying == true else { throw ControllerConnectionError.unavailable("Reconnect your SPARC box over Bluetooth before continuing setup.") }
         let id = UUID().uuidString.lowercased()
         // Device time from the challenge avoids requiring a first-boot Pi to have network time already.
         let data = try codec.sealRequest(operation: operation, body: body, id: id, timestamp: info.serverTime + ProcessInfo.processInfo.systemUptime - infoReceivedAt)
@@ -848,7 +1020,7 @@ final class ControllerExchangeGate {
         devices.sort { $0.rssi > $1.rssi }
     }
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { guard self.peripheral?.identifier == peripheral.identifier else { return }; peripheral.discoverServices([Self.serviceUUID]) }
-    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) { guard self.peripheral?.identifier == peripheral.identifier else { return }; connectionFailed(error ?? ControllerConnectionError.unavailable("Could not connect. Keep your controller nearby and retry.")) }
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) { guard self.peripheral?.identifier == peripheral.identifier else { return }; connectionFailed(error ?? ControllerConnectionError.unavailable("Could not connect. Keep your SPARC box nearby and retry.")) }
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         // iOS reopened SPARC in the background for the link it kept; pick it up once Bluetooth reports on.
         let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
@@ -872,7 +1044,7 @@ final class ControllerExchangeGate {
         failPending(failure)
         stage = .idle
         statusMessage = savedController == nil ? "Controller disconnected. Scan to reconnect."
-            : "Bluetooth disconnected. SPARC will reconnect to your saved controller when it is nearby."
+            : "Bluetooth disconnected. SPARC will reconnect to your SPARC box when it is nearby."
         // Out of range or the box restarted: iOS reconnects as soon as it can, like headphones.
         holdSavedLink(peripheral)
     }
@@ -908,7 +1080,7 @@ final class ControllerExchangeGate {
                 codec = try ControllerWireCodec(setupKey: candidate.setupKey, info: info, client: .current)
                 reconnectCandidate = nil; connectionAttemptID = nil; holdingLink = false
                 stage = .ready
-                statusMessage = "Your Bluetooth controller is connected."
+                statusMessage = "Your SPARC box is connected."
                 let waiter = connectionWaiter; connectionWaiter = nil
                 waiter?.resume()
             } catch { connectionFailed(error) }
@@ -918,7 +1090,7 @@ final class ControllerExchangeGate {
             if acceptsPairingCode {
                 // SPARC boxes come with the code 0000: connect without typing. The code field appears only if the
                 // box has another code.
-                statusMessage = "Connecting to your controller…"
+                statusMessage = "Connecting to your SPARC box…"
                 // Busy from now on, so the code field never flashes up before the default code is tried.
                 isWorking = true
                 let attempt = generation
@@ -958,7 +1130,7 @@ final class ControllerExchangeGate {
                       let response = try? codec.openResponse(payload),
                       response.id.caseInsensitiveCompare(pendingID) == .orderedSame else { continue }
                 pendingResponse = response.ok ? .success(response)
-                    : .failure(ControllerConnectionError.unavailable(response.error?.message ?? "The controller could not complete this request."))
+                    : .failure(ControllerConnectionError.unavailable(ControllerWording.boxMessage(response.error?.message) ?? "Your SPARC box could not complete this request."))
                 finishPendingResponse()
             }
         }
@@ -989,3 +1161,76 @@ final class ControllerExchangeGate {
     private var timing: (operation: String, sent: Int, received: Int, started: TimeInterval) = ("", 0, 0, 0)
     #endif
 }
+
+#if DEBUG
+/// A pretend SPARC box for the simulator (debug builds only), answering the Bluetooth requests the Wi-Fi
+/// screens make, with the same rules and messages as a box in the field running older software:
+/// - `--fake-wifi home`: on "Home Wi-Fi", setup closed (change it: the box "restarts" after a few status reads).
+/// - `--fake-wifi lost`: says connected with no network, setup closed (the case a moved box hits).
+/// - `--fake-wifi off`: not on Wi-Fi, setup open.
+/// Join with password `wrongpass` to see a refusal, or pick "Drops Bluetooth" to see the link drop mid-join.
+/// `--fake-box-nearby` starts unpaired (setup finds it and pairs with 0000); `--fake-box-code 1234` gives it another code.
+@MainActor final class FakeBluetoothBox {
+    private var connected: Bool
+    private var ssid: String?
+    private var started: Date
+    private var lastStatusRead: Date?
+    private var pollingReads = 0
+
+    init(mode: String) {
+        switch mode {
+        case "lost": connected = true; ssid = nil; started = Date().addingTimeInterval(-6 * 3_600)
+        case "off": connected = false; ssid = nil; started = Date().addingTimeInterval(-6 * 3_600)
+        default: connected = true; ssid = "Home Wi-Fi"; started = Date().addingTimeInterval(-6 * 3_600)
+        }
+    }
+
+    private var uptime: TimeInterval { Date().timeIntervalSince(started) }
+    /// Older boxes take a network while offline or in their first ten minutes; a box with no network that
+    /// still says "connected" counts as online.
+    private var canSetUp: Bool { !connected || uptime < 600 }
+
+    func answer(_ operation: String, _ body: [String: WireValue]) async throws -> [String: WireValue] {
+        switch operation {
+        case "status":
+            try await Task.sleep(nanoseconds: 400_000_000)
+            noteStatusRead()
+            var wifi: [String: WireValue] = ["connected": .bool(connected), "canSetUp": .bool(canSetUp)]
+            wifi["ssid"] = ssid.map { .string($0) } ?? .null
+            return ["uptimeSeconds": .number(Double(Int(uptime))), "bluetooth": .bool(true), "temperatureC": .number(41), "wifi": .object(wifi)]
+        case "wifi.scan":
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            guard canSetUp else { throw Self.closed }
+            let names: [(String, Double)] = [("Home Wi-Fi", 86), ("Neighbors 2.4G", 52), ("Drops Bluetooth", 40), ("Coffee Shop Guest", 22)]
+            return ["networks": .array(names.map { .object(["ssid": .string($0.0), "strength": .number($0.1), "secured": .bool(true)]) })]
+        case "wifi.provision":
+            try await Task.sleep(nanoseconds: 4_000_000_000)
+            guard canSetUp else { throw Self.closed }
+            guard case .string(let name)? = body["ssid"], case .string(let password)? = body["password"] else {
+                throw ControllerConnectionError.invalidMessage
+            }
+            if password == "wrongpass" {
+                throw ControllerConnectionError.unavailable("The Pi could not join that network. Check its signal, Wi-Fi name and password, then retry.")
+            }
+            connected = true; ssid = name
+            // The radio is shared: joining can drop Bluetooth before the answer leaves the box.
+            if name == "Drops Bluetooth" { throw ControllerConnectionError.disconnected }
+            return ["connected": .bool(true)]
+        default:
+            throw ControllerConnectionError.unavailable("The fake SPARC box doesn't answer \(operation).")
+        }
+    }
+
+    /// The restart steps read status every 4 seconds. After a few of those in a row, act as if the owner
+    /// unplugged the box and plugged it back in.
+    private func noteStatusRead() {
+        let now = Date()
+        if let last = lastStatusRead, now.timeIntervalSince(last) < 6 { pollingReads += 1 } else { pollingReads = 0 }
+        lastStatusRead = now
+        if pollingReads >= 3, !canSetUp { started = now; pollingReads = 0 }
+    }
+
+    private static let closed = ControllerConnectionError.unavailable(
+        "Your Pi is already on Wi-Fi. To switch networks, restart the Pi and set Wi-Fi within 10 minutes.")
+}
+#endif

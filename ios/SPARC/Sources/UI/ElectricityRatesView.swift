@@ -42,7 +42,7 @@ struct ElectricityRatesView: View {
                     SPARCInfoButton("About these rates") {
                         Text("ComEd hourly supply + Time-of-Day delivery. Other supply charges, capacity, IEDT, taxes and monthly fees are additional.")
                         Text("Choose the delivery class shown on your ComEd bill. Rates are for the current hour in Chicago time.")
-                        Text("History: up to 7 days kept on your Pi. Blank rates were not reported. Partial-hour and day-ahead values are estimates and can differ once settled; future estimates are lighter in the chart.")
+                        Text("History: up to 7 days kept on your SPARC box. Blank rates were not reported. Partial-hour and day-ahead values are estimates and can differ once settled; future estimates are lighter in the chart.")
                         Link("ComEd tariff and adjustments", destination: ComEdDeliveryClass.sourceURL)
                             .foregroundStyle(SPARCTheme.spark)
                         Text("Verified November 12, 2026 for November–December billing. Match the delivery class and Time-of-Day enrollment to your bill.")
@@ -71,7 +71,7 @@ struct ElectricityRatesView: View {
             Divider().overlay(SPARCTheme.line)
             component("Hourly supply", value: supply)
             component("Time-of-Day delivery", value: delivery)
-            if supply == nil { Text("Connect to your Pi for live supply.").sparcFont(12).foregroundStyle(SPARCTheme.warning) }
+            if supply == nil { Text("Connect to your SPARC box for live supply.").sparcFont(12).foregroundStyle(SPARCTheme.warning) }
         }.padding(18).sparcSurface(radius: 24)
     }
     private var deliveryCard: some View {

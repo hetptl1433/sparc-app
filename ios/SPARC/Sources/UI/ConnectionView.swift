@@ -51,7 +51,7 @@ struct TeslaConnectionSetupView: View {
             if store.connectionsIsStale { offlineNotice }
             if let tesla {
                 if !tesla.configured {
-                    notice("Tesla isn't available on this SPARC controller yet.")
+                    notice("Tesla isn't available on this SPARC box yet.")
                 } else if !tesla.authorized && store.teslaAccounts.isEmpty {
                     connectCard
                 } else {
@@ -63,7 +63,7 @@ struct TeslaConnectionSetupView: View {
                     }
                 }
             } else if !store.connectionsIsStale {
-                notice("Connect to your SPARC controller to set up Tesla.")
+                notice("Connect to your SPARC box to set up Tesla.")
             }
             feedback
         }
@@ -73,7 +73,7 @@ struct TeslaConnectionSetupView: View {
 
     private var offlineNotice: some View {
         card {
-            Label("Can't reach your SPARC controller", systemImage: "wifi.slash")
+            Label("Can't reach your SPARC box", systemImage: "wifi.slash")
                 .sparcFont(15, weight: .semibold).foregroundStyle(SPARCTheme.warning)
             Button("Try again") { Task { await store.refresh(); if connected { await check() } } }
                 .disabled(store.busy).foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
@@ -611,7 +611,7 @@ enum TeslaMessage {
             return "Your Tesla didn't answer. If it's asleep, open the Tesla app to wake it, then try again."
         }
         if text.contains("proxy") {
-            return "SPARC can see your Tesla, but charging control isn't ready on your controller yet. Restart the controller, then try again."
+            return "SPARC can see your Tesla, but charging control isn't ready on your SPARC box yet. Restart your SPARC box, then try again."
         }
         if text.contains("virtual-key") || text.contains("approve sparc") || text.contains("verification") {
             return "Approve SPARC in the Tesla app, then try again."
@@ -624,7 +624,7 @@ enum TeslaMessage {
             return "Your Tesla sign-in needs to be done again. Connect Tesla to continue."
         }
         if text.contains("could not be confirmed") || text.contains("could not be reached") {
-            return "Couldn't reach Tesla. Check your controller's internet connection, then try again."
+            return "Couldn't reach Tesla. Check your SPARC box's internet connection, then try again."
         }
         return message
     }
@@ -1070,7 +1070,7 @@ struct ConnectionAmbientGlow: View {
 
 private enum ConnectionLook: Equatable { case connected, reconnecting, offline, none }
 
-/// Home controller connection: status, sync, reconnect and forget.
+/// Home controller connection: the box in use, four links at a glance, switching boxes, Wi-Fi and forget.
 struct ConnectionView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
@@ -1084,6 +1084,10 @@ struct ConnectionView: View {
     @State private var confirmForget = false
     @State private var actionError: String?
 
+    @State private var showWiFi: Bool
+    /// Opens straight on Wi-Fi & Status (Home's "no Wi-Fi" card), with Back to Connection.
+    init(opensWiFi: Bool = false) { _showWiFi = State(initialValue: opensWiFi) }
+
     private var controller: PairedController? { manager.savedController }
 
     private var look: ConnectionLook {
@@ -1095,17 +1099,12 @@ struct ConnectionView: View {
     }
 
     private var overBluetooth: Bool { store.isDemo || controller?.bluetoothPeripheralID != nil }
-    private var transport: String { overBluetooth ? "Bluetooth" : "Home network" }
-    /// Pi status and Wi-Fi come over the saved Bluetooth pairing only.
+    /// Box status and Wi-Fi come over the saved Bluetooth pairing only.
     private var hasBluetoothController: Bool { controller?.bluetoothPeripheralID != nil }
 
-    private var title: String { look == .none ? "No controller yet" : "Home controller" }
-    private var subtitle: String {
-        if look == .none { return "Connect your Raspberry Pi to charge on your schedule." }
-        guard !store.isDemo, let controller else { return "Bluetooth" }
-        // The Bluetooth name tells two Pis apart (every app-test Pi reports the same deviceName),
-        // and the model is no longer assumed: this works for a Pi 4 or a Pi 5.
-        return "\(controller.displayName) · \(transport)"
+    private var title: String {
+        if look == .none { return "No SPARC box yet" }
+        return store.isDemo ? "SPARC box" : controller?.bluetoothName ?? "SPARC box"
     }
     private var statusText: String {
         switch look {
@@ -1129,41 +1128,18 @@ struct ConnectionView: View {
         }
     }
 
-    /// Facts the Pi itself reported over Bluetooth, e.g. "Wi-Fi: Home · Running for 3h 12m · 42°C".
-    private var piFacts: [String] {
-        guard !store.isDemo, hasBluetoothController, let status = manager.controllerStatus else { return [] }
-        var items: [String] = []
-        if let wifi = status.wifi {
-            items.append(wifi.connected ? "Wi-Fi: \(wifi.ssid ?? "connected")" : "Wi-Fi: not connected")
-        }
-        items.append("Running for \(SPARCFormat.duration(status.uptimeSeconds / 60))")
-        if let celsius = status.temperatureC { items.append("\(Int(celsius.rounded()))°C") }
-        return items
-    }
-
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                hero
-                switch look {
-                case .connected:
-                    facts.padding(.top, 20)
-                    if !piFacts.isEmpty { piFactsRow.padding(.top, 10) }
-                    if let offset = store.controllerClockOffset { clockWarning(offset).padding(.top, 10) }
-                    syncButton.padding(.top, 12)
-                case .reconnecting:
-                    reconnectingCard.padding(.top, 20)
-                case .offline:
-                    offlineActions.padding(.top, 20)
-                case .none:
+                header
+                if look == .none {
                     SPARCActionButton(title: "Set up your SPARC box", symbol: "plus", kind: .primary, height: 58) { showNewBox = true }
                         .accessibilityIdentifier("connection.connect")
-                        .padding(.top, 24)
-                }
-                if look != .none {
-                    chargingProvider.padding(.top, 14)
-                    nightNote.padding(.top, 14)
-                    if !store.isDemo, controller != nil { controllersCard.padding(.top, 12) }
+                        .padding(.top, 28)
+                } else {
+                    links.padding(.top, 28)
+                    if look == .offline { offlineActions.padding(.top, 24) }
+                    if !store.isDemo, controller != nil { boxesCard.padding(.top, 10) }
                     options.padding(.top, 12)
                 }
             }
@@ -1174,221 +1150,233 @@ struct ConnectionView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
+        .refreshable {
+            // Pull down to sync, like Mail: no button needed while it's connected.
+            guard look != .none else { return }
+            await sync(announce: "Synced")
+        }
         .background { ConnectionAmbientGlow(color: ambient) }
         .navigationTitle("Connection")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(SPARCTheme.background, for: .navigationBar)
         .navigationDestination(isPresented: $showSetup) { ControllerSetupView() }
+        .navigationDestination(isPresented: $showWiFi) { ControllerStatusView() }
         .newBoxSetup(isPresented: $showNewBox, store: store, manager: manager)
         .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: look)
         .task {
-            // Fresh Pi facts each time the screen opens, but only while the controller is reachable.
+            // The Wi-Fi icon needs the box's own report, read each time the screen opens while it's reachable.
             if !store.isDemo, hasBluetoothController, look == .connected { await manager.refreshStatus() }
         }
     }
 
-    // MARK: Hero
+    // MARK: Header
 
-    private var hero: some View {
-        VStack(spacing: 0) {
-            ConnectionHero(look: look)
-            HStack(spacing: 8) {
-                if look == .connected { SPARCStatusDot() }
-                Text(statusText).sparcFont(14, weight: .bold).tracking(0.14)
-                    .foregroundStyle(statusColor)
-            }
-            .padding(.top, 4)
-            .accessibilityIdentifier("connection.status")
+    private var header: some View {
+        VStack(spacing: 8) {
             Text(title).sparcFont(28, weight: .bold).tracking(-0.84)
                 .multilineTextAlignment(.center)
-                .padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
-            Text(subtitle).sparcFont(14).foregroundStyle(SPARCTheme.muted)
-                .multilineTextAlignment(.center)
-                .padding(.top, 4)
-                .padding(.horizontal, 12)
+            if look != .none {
+                HStack(spacing: 8) {
+                    if look == .connected { SPARCStatusDot() }
+                    else if look == .reconnecting { ProgressView().controlSize(.mini).tint(SPARCTheme.mint) }
+                    Text(statusText).sparcFont(14, weight: .bold).tracking(0.14)
+                        .foregroundStyle(statusColor)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("connection.status")
+            }
         }
         .frame(maxWidth: .infinity)
+        .padding(.top, 22)
+    }
+
+    // MARK: Links
+
+    private var boxLink: ConnectionLinkLevel {
+        switch look {
+        case .connected: .on
+        case .reconnecting: .pending
+        case .offline, .none: .off
+        }
+    }
+
+    /// On Wi-Fi with internet, on Wi-Fi without it (its clock can't be set), or not on Wi-Fi.
+    private var wifiLink: ConnectionLinkLevel {
+        if store.isDemo { return .on }
+        if store.controllerClockOffset != nil { return .warn }
+        if hasBluetoothController {
+            guard let wifi = manager.controllerStatus?.wifi else { return .unknown }
+            return wifi.needsNetwork(clockOffset: nil) ? .off : .on
+        }
+        // A box reached over the home network is on Wi-Fi by definition.
+        return look == .connected ? .on : .unknown
+    }
+
+    /// Ready once signed in, with a car chosen and SPARC approved in the Tesla app.
+    private var teslaLink: ConnectionLinkLevel {
+        guard let tesla = store.connections?.tesla else { return store.isDemo ? .off : .unknown }
+        guard tesla.configured, tesla.authorized else { return store.teslaAccounts.isEmpty ? .off : .warn }
+        return tesla.vehicleId == nil || tesla.keyPaired == false ? .warn : .on
+    }
+
+    /// For anything not working, the next step, read by VoiceOver with the icon.
+    private func hint(_ id: String) -> String? {
+        let items = SetupCheck.items(paired: store.isDemo || controller != nil, reachable: look == .connected,
+                                     boxName: title, transport: overBluetooth ? "Bluetooth" : "Wi-Fi",
+                                     connections: store.connections, connectionsStale: store.connectionsIsStale,
+                                     wifi: store.isDemo ? nil : manager.controllerStatus?.wifi,
+                                     clockOffset: store.controllerClockOffset)
+        guard let item = items.first(where: { $0.id == id }), item.state != .ok else { return nil }
+        return item.detail
+    }
+
+    private var plugLink: ConnectionLinkLevel {
+        guard let plug = store.connections?.smartPlug else { return store.isDemo ? .off : .unknown }
+        if plug.verified == true { return .on }
+        return (plug.address ?? "").isEmpty ? .off : .warn
+    }
+
+    private var links: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top),
+                            count: typeSize.isAccessibilitySize ? 2 : 4)
+        return LazyVGrid(columns: columns, spacing: 18) {
+            ConnectionLinkIcon(label: overBluetooth ? "Bluetooth" : "Network", level: boxLink, hint: hint("box")) {
+                if overBluetooth { ConnectionBluetoothMark(size: 22, color: boxLink.tint) }
+                else { Image(systemName: "network").font(.system(size: 20, weight: .semibold)).foregroundStyle(boxLink.tint) }
+            }
+            .accessibilityIdentifier("connection.link.box")
+            linkButton(hasBluetoothController) {
+                ConnectionLinkIcon(label: "Wi-Fi", level: wifiLink, hint: hint("wifi")) {
+                    Image(systemName: wifiLink == .off ? "wifi.slash" : "wifi")
+                        .font(.system(size: 20, weight: .semibold)).foregroundStyle(wifiLink.tint)
+                }
+            } destination: { ControllerStatusView() }
+            .accessibilityIdentifier("connection.link.wifi")
+            linkButton(!store.isDemo) {
+                ConnectionLinkIcon(label: "Tesla", level: teslaLink, hint: hint("tesla")) {
+                    Image(systemName: "bolt.car").font(.system(size: 20, weight: .semibold)).foregroundStyle(teslaLink.tint)
+                }
+            } destination: { TeslaCarSettingsView() }
+            .accessibilityIdentifier("connection.link.tesla")
+            linkButton(!store.isDemo) {
+                ConnectionLinkIcon(label: "Plug", level: plugLink, hint: hint("plug")) {
+                    Image(systemName: "powerplug").font(.system(size: 20, weight: .semibold)).foregroundStyle(plugLink.tint)
+                }
+            } destination: { SmartPlugSettingsView() }
+            .accessibilityIdentifier("connection.link.plug")
+        }
         .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("connection.links")
     }
 
-    // MARK: Connected
-
-    private var facts: some View {
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(spacing: 8))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
-        return layout {
-            ConnectionFactTile(title: "Connection") {
-                Group {
-                    if overBluetooth { ConnectionBluetoothMark(size: 20) }
-                    else { Image(systemName: "wifi").font(.system(size: 18, weight: .semibold)).foregroundStyle(SPARCTheme.spark).accessibilityHidden(true) }
-                }
-                .frame(height: 22, alignment: .leading)
-                Text(transport).sparcFont(14, weight: .semibold)
-                    .lineLimit(2).minimumScaleFactor(0.85)
-            }
-            ConnectionFactTile(title: "Last sync") {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(working ? "Syncing" : store.lastSync.map { SPARCFormat.ago($0, now: context.date) } ?? "Not yet")
-                        .sparcFont(20, weight: .bold).tracking(-0.4).monospacedDigit()
-                        .foregroundStyle(working ? SPARCTheme.spark : .white)
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                }
-            }
-            ConnectionFactTile(title: "Security") {
-                Image(systemName: "lock").font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(SPARCTheme.spark)
-                    .frame(height: 22, alignment: .leading)
-                    .accessibilityHidden(true)
-                Text("Encrypted").sparcFont(14, weight: .semibold)
-            }
+    @ViewBuilder private func linkButton<Label: View, Destination: View>(_ enabled: Bool,
+                                                                         @ViewBuilder label: () -> Label,
+                                                                         @ViewBuilder destination: @escaping () -> Destination) -> some View {
+        if enabled {
+            NavigationLink(destination: destination, label: label).buttonStyle(SPARCPressStyle())
+        } else {
+            label()
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// One quiet line of real facts from the Pi.
-    private var piFactsRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "cpu").font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(SPARCTheme.tertiary)
-                .accessibilityHidden(true)
-            Text(piFacts.joined(separator: " · ")).sparcFont(12.5).monospacedDigit()
-                .foregroundStyle(SPARCTheme.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 6)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("connection.piFacts")
-    }
-
-    private var syncButton: some View {
-        SPARCActionButton(title: working ? "Syncing…" : "Sync now", symbol: "arrow.clockwise", kind: .tinted, height: 54, busy: working) {
-            Task { await sync(announce: "Synced · schedule and charge are up to date") }
-        }
-        .accessibilityIdentifier("connection.syncNow")
-    }
-
-    // MARK: Reconnecting and offline
-
-    private var reconnectingCard: some View {
-        HStack(spacing: 12) {
-            ProgressView().controlSize(.small).tint(SPARCTheme.spark)
-                .frame(width: 30, height: 30)
-            Text("Reconnecting to your controller").sparcFont(15, weight: .semibold)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 14)
-        .sparcSurface(radius: 24)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("connection.reconnecting")
-    }
+    // MARK: Offline
 
     private var offlineActions: some View {
         VStack(spacing: 0) {
-            SPARCActionButton(title: "Reconnect", symbol: "arrow.clockwise", kind: .primary, height: 58) {
-                Task { await sync(announce: "Connected to Home controller") }
+            SPARCActionButton(title: "Reconnect", symbol: "arrow.clockwise", kind: .primary, height: 56) {
+                Task { await sync(announce: "Connected to SPARC box") }
             }
-            .shadow(color: SPARCTheme.spark.opacity(0.3), radius: 15, y: 10)
             .accessibilityIdentifier("connection.reconnect")
             if let message = store.connectionMessage {
                 Text(message).sparcFont(12.5).foregroundStyle(SPARCTheme.tertiary)
                     .multilineTextAlignment(.center)
-                    .padding(.top, 6)
+                    .padding(.top, 8)
                     .accessibilityIdentifier("connection.message")
             }
-            tips.padding(.top, 14)
         }
     }
 
-    private var tips: some View {
-        let items = overBluetooth
-            ? ["Move within 10 meters of the Pi.",
-               "Check the Pi has power.",
-               "Turn Bluetooth on."]
-            : ["Join your Pi's Wi-Fi.",
-               "Check the Pi has power.",
-               "Allow Local Network for SPARC."]
-        return VStack(alignment: .leading, spacing: 0) {
-            Text("If it doesn't connect").sparcFont(13, weight: .semibold)
-                .foregroundStyle(Color(white: 0.79))
-                .padding(.top, 12).padding(.bottom, 4)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(Array(items.enumerated()), id: \.offset) { index, text in
-                if index > 0 { Rectangle().fill(Color(white: 0.11)).frame(height: 1) }
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text("\(index + 1)").sparcFont(13.5, weight: .bold).foregroundStyle(SPARCTheme.spark)
-                    Text(text).sparcFont(13.5).foregroundStyle(SPARCTheme.muted)
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
+    // MARK: Boxes and options
+
+    private func sectionLabel(_ title: String) -> some View {
+        Text(title)
+            .sparcFont(12, weight: .semibold).tracking(1)
+            .textCase(.uppercase)
+            .foregroundStyle(SPARCTheme.tertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 18).padding(.bottom, 8).padding(.horizontal, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    /// Every box saved on this iPhone: the one in use, then the ones to switch to.
+    private var boxesCard: some View {
+        VStack(spacing: 0) {
+            sectionLabel("SPARC boxes")
+            VStack(spacing: 0) {
+                if let controller {
+                    boxRow(controller.bluetoothName) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark").font(.system(size: 12, weight: .bold))
+                            Text("In use").sparcFont(13.5, weight: .semibold)
+                        }
+                        .foregroundStyle(SPARCTheme.spark)
+                    }
                 }
-                .padding(.top, 9).padding(.bottom, index == items.count - 1 ? 13 : 9)
-                .accessibilityElement(children: .combine)
+                ForEach(manager.otherControllers, id: \.deviceID) { other in
+                    optionDivider
+                    boxRow(other.bluetoothName) {
+                        Menu {
+                            Button("Remove from this iPhone", systemImage: "trash", role: .destructive) {
+                                manager.removeOtherController(other)
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(SPARCTheme.muted)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("More for \(other.bluetoothName)")
+                        Button { switchTo(other) } label: {
+                            Text("Switch").sparcFont(14, weight: .bold).foregroundStyle(SPARCTheme.onSpark)
+                                .padding(.horizontal, 16).frame(minHeight: 34)
+                                .background(SPARCTheme.spark, in: Capsule())
+                        }
+                        .buttonStyle(SPARCPressStyle())
+                        .disabled(working || store.busy)
+                        .accessibilityLabel("Switch to \(other.bluetoothName)")
+                        .accessibilityIdentifier("connection.switch.\(other.deviceID)")
+                    }
+                }
+                optionDivider
+                Button { showNewBox = true } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus").font(.system(size: 14, weight: .bold))
+                        Text("Add SPARC box").sparcFont(15, weight: .semibold)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(SPARCTheme.spark)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(SPARCPressStyle())
+                .accessibilityIdentifier("connection.connectAnother")
             }
+            .sparcSurface(radius: 22)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("connection.controllers")
+    }
+
+    private func boxRow<Trailing: View>(_ name: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 10) {
+            Text(name).sparcFont(15, weight: .semibold)
+            Spacer(minLength: 8)
+            trailing()
         }
         .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sparcSurface(radius: 22)
-    }
-
-    // MARK: Night note and options
-
-    private var chargingProvider: some View {
-        NavigationLink { TeslaConnectionSetupView() } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "car.side").foregroundStyle(SPARCTheme.spark)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Charging with").sparcFont(12).foregroundStyle(SPARCTheme.muted)
-                    Text(store.chargingCarName).sparcFont(16, weight: .semibold)
-                    if store.connectionsIsStale { Text("Last confirmed").sparcFont(12).foregroundStyle(SPARCTheme.warning) }
-                }
-                Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(SPARCTheme.tertiary)
-            }
-            .padding(16).sparcSurface(radius: 20)
-        }
-        .buttonStyle(SPARCPressStyle())
-        .accessibilityIdentifier("connection.chargingProvider")
-    }
-
-    /// A Pi with no internet keeps whatever time it had when it last shut down, and plans tonight's
-    /// charging by that clock. Say so plainly, with the fix.
-    private func clockWarning(_ offset: TimeInterval) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "clock.badge.exclamationmark").font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(SPARCTheme.warning)
-                .padding(.top, 1)
-                .accessibilityHidden(true)
-            Text("Your SPARC box's clock is \(SPARCFormat.clockOffset(offset)), so it may charge at the wrong times. Connect it to Wi-Fi so it can set its clock.")
-                .sparcFont(13.5).foregroundStyle(Color(white: 0.79))
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sparcSurface(radius: 20)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("connection.clockWarning")
-    }
-
-    private var nightNote: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "moon").font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(SPARCTheme.spark)
-                .padding(.top, 1)
-                .accessibilityHidden(true)
-            Text(store.activeConnectionMode == .tesla
-                 ? "Tesla charging uses manual commands. Refresh vehicle readings when you need them."
-                 : "Your Pi keeps tonight's plan running even when your phone is away.")
-                .sparcFont(13.5).foregroundStyle(Color(white: 0.79))
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sparcSurface(radius: 20)
-        .accessibilityElement(children: .combine)
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
     }
 
     private var options: some View {
@@ -1401,94 +1389,32 @@ struct ConnectionView: View {
             VStack(spacing: 0) {
                 if hasBluetoothController {
                     NavigationLink { ControllerStatusView() } label: {
-                        optionRow("Status & Wi-Fi", chevron: true)
+                        optionRow("Wi-Fi & Status", chevron: true)
                     }
                     .buttonStyle(SPARCPressStyle())
                     .accessibilityIdentifier("connection.statusWiFi")
-                    optionDivider
                 }
-                Button { showNewBox = true } label: {
-                    optionRow(controller == nil ? "Set up your SPARC box" : "Set up another SPARC box", chevron: true)
-                }
-                .buttonStyle(SPARCPressStyle())
-                .accessibilityIdentifier("connection.connectAnother")
-                if controller != nil {
-                    optionDivider
+                if controller == nil {
+                    Button { showNewBox = true } label: { optionRow("Set up your SPARC box", chevron: true) }
+                        .buttonStyle(SPARCPressStyle())
+                        .accessibilityIdentifier("connection.connectAnother")
+                } else {
+                    if hasBluetoothController { optionDivider }
                     Button { actionError = nil; confirmForget = true } label: {
-                        optionRow("Forget this controller", color: SPARCTheme.dangerText)
+                        optionRow("Forget this SPARC box", color: SPARCTheme.dangerText)
                     }
                     .buttonStyle(SPARCPressStyle())
                     .disabled(store.busy)
                     .accessibilityIdentifier("connection.forget")
-                    .confirmationDialog("Forget this controller?", isPresented: $confirmForget, titleVisibility: .visible) {
-                        Button("Forget controller", role: .destructive) { forget() }
+                    .confirmationDialog("Forget this SPARC box?", isPresented: $confirmForget, titleVisibility: .visible) {
+                        Button("Forget SPARC box", role: .destructive) { forget() }
                         Button("Keep it", role: .cancel) {}
                     } message: {
-                        Text("The Pi keeps its schedule. You can reconnect any time.")
+                        Text("Your SPARC box keeps its schedule. You can reconnect any time.")
                     }
                 }
             }
             .sparcSurface(radius: 22)
-        }
-    }
-
-    /// Every controller saved on this iPhone: the one in use, then the kept ones to switch to.
-    private var controllersCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Your controllers", systemImage: "rectangle.stack").sparcFont(15, weight: .semibold)
-            if let controller {
-                controllerLine(controller) {
-                    Text("In use").sparcFont(13, weight: .bold).foregroundStyle(SPARCTheme.spark)
-                        .padding(.horizontal, 12).frame(minHeight: 30)
-                        .background(SPARCTheme.spark.opacity(0.14), in: Capsule())
-                }
-            }
-            ForEach(manager.otherControllers, id: \.deviceID) { other in
-                controllerLine(other) {
-                    Menu {
-                        Button("Remove from this iPhone", systemImage: "trash", role: .destructive) {
-                            manager.removeOtherController(other)
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(SPARCTheme.muted)
-                            .frame(width: 40, height: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("More for \(other.bluetoothName)")
-                    Button { switchTo(other) } label: {
-                        Text("Switch").sparcFont(14, weight: .bold).foregroundStyle(SPARCTheme.onSpark)
-                            .padding(.horizontal, 16).frame(minHeight: 38)
-                            .background(SPARCTheme.spark, in: Capsule())
-                    }
-                    .buttonStyle(SPARCPressStyle())
-                    .disabled(working || store.busy)
-                    .accessibilityLabel("Switch to \(other.bluetoothName)")
-                    .accessibilityIdentifier("connection.switch.\(other.deviceID)")
-                }
-            }
-            if manager.otherControllers.isEmpty {
-                Text("Set up another SPARC box and it shows up here, to switch between them.")
-                    .sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sparcSurface(radius: 22)
-        .accessibilityIdentifier("connection.controllers")
-    }
-
-    private func controllerLine<Trailing: View>(_ item: PairedController,
-                                                @ViewBuilder trailing: () -> Trailing) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.bluetoothName).sparcFont(15, weight: .semibold)
-                Text(item.bluetoothPeripheralID != nil ? "Bluetooth" : "Home network")
-                    .sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
-            }
-            Spacer(minLength: 8)
-            trailing()
         }
     }
 
@@ -1519,7 +1445,7 @@ struct ConnectionView: View {
         defer { working = false }
         await store.refreshFromUser()
         guard !Task.isCancelled, store.userRefreshMessage == nil else { return }
-        // Pi facts ride the same Bluetooth link, after canonical state has answered.
+        // Box facts ride the same Bluetooth link, after canonical state has answered.
         if !store.isDemo, store.snapshot.state != .offline { await manager.refreshStatus() }
         guard !Task.isCancelled else { return }
         if store.isDemo || store.snapshot.state != .offline { toast(message) }
@@ -1530,7 +1456,7 @@ struct ConnectionView: View {
         actionError = nil
         manager.switchController(to: other)
         guard manager.savedController?.deviceID == other.deviceID else {
-            actionError = manager.errorMessage ?? "Couldn't switch controllers. Try again."
+            actionError = manager.errorMessage ?? "Couldn't switch SPARC boxes. Try again."
             return
         }
         store.clearControllerState()
@@ -1550,77 +1476,78 @@ struct ConnectionView: View {
             actionError = nil
             DispatchQueue.main.async { showSetup = true }
         } else {
-            actionError = manager.errorMessage ?? store.errorMessage ?? "Couldn't remove the controller. Try again."
+            actionError = manager.errorMessage ?? store.errorMessage ?? "Couldn't remove your SPARC box. Try again."
         }
     }
 }
 
 // MARK: - Pieces
 
-private struct ConnectionHero: View {
-    let look: ConnectionLook
+/// Connected (green check), needs attention (amber), not connected (grey), connecting, or not known yet.
+enum ConnectionLinkLevel: Equatable {
+    case on, warn, off, pending, unknown
 
-    var body: some View {
-        let connected = look == .connected
-        let dimmed = look == .offline || look == .none
-        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
-        ZStack {
-            if look == .connected {
-                Circle().strokeBorder(SPARCTheme.spark.opacity(0.22), lineWidth: 1).frame(width: 200, height: 200)
-            }
-            if look == .reconnecting {
-                Circle().strokeBorder(Color(white: 0.137), lineWidth: 1).frame(width: 200, height: 200)
-            }
-            shape
-                .fill(connected ? Color(red: 13 / 255, green: 23 / 255, blue: 18 / 255) : Color(white: 0.055))
-                .overlay(shape.strokeBorder(connected ? SPARCTheme.spark.opacity(0.45) : Color(white: 0.165), lineWidth: 1))
-                .shadow(color: connected ? SPARCTheme.spark.opacity(0.25) : .clear, radius: 20)
-                .frame(width: 150, height: 118)
-                .overlay {
-                    ConnectionPiBoard(pcbStroke: connected ? SPARCTheme.green : Color(white: 0.227),
-                                      pins: connected ? SPARCTheme.spark : Color(white: 0.29),
-                                      led: dimmed ? Color(white: 0.29) : SPARCTheme.spark)
-                        .frame(width: 118, height: 86)
-                        .opacity(dimmed ? 0.45 : 1)
-                }
-                .overlay(alignment: .bottomTrailing) { badge.offset(x: 12, y: 12) }
+    var tint: Color {
+        switch self {
+        case .on: SPARCTheme.spark
+        case .warn: SPARCTheme.warning
+        case .off, .pending, .unknown: Color(white: 0.55)
         }
-        .frame(width: 240, height: 220)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Raspberry Pi controller")
     }
-
-    private var badge: some View {
-        let fill: Color = switch look {
-        case .connected: SPARCTheme.spark
-        case .reconnecting: Color(red: 30 / 255, green: 58 / 255, blue: 44 / 255)
-        case .offline, .none: Color(white: 0.165)
-        }
-        let glyph: Color = switch look {
-        case .connected: SPARCTheme.onSpark
-        case .reconnecting: SPARCTheme.spark
-        case .offline, .none: SPARCTheme.tertiary
-        }
-        return ZStack {
-            Circle().fill(.black).frame(width: 46, height: 46)
-            Circle().fill(fill).frame(width: 40, height: 40)
-            ConnectionBluetoothMark(size: 18, color: glyph)
+    var spoken: String {
+        switch self {
+        case .on: "connected"
+        case .warn: "needs attention"
+        case .off: "not connected"
+        case .pending: "connecting"
+        case .unknown: "checking"
         }
     }
 }
 
-private struct ConnectionFactTile<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: Content
+/// One link at a glance: an icon in a circle, a badge that says connected or not, and a one-word name.
+struct ConnectionLinkIcon<Symbol: View>: View {
+    let label: String
+    let level: ConnectionLinkLevel
+    var hint: String? = nil
+    @ViewBuilder var symbol: Symbol
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).sparcFont(11.5, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-            content
+        VStack(spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                Circle()
+                    .fill(level == .on ? SPARCTheme.spark.opacity(0.14) : Color(white: 0.085))
+                    .overlay(Circle().stroke(level == .on ? SPARCTheme.spark.opacity(0.35) : SPARCTheme.cardLine, lineWidth: 1))
+                    .overlay { symbol }
+                    .frame(width: 60, height: 60)
+                badge.offset(x: 3, y: 3)
+            }
+            .frame(width: 66, height: 66)
+            Text(label).sparcFont(12.5, weight: .semibold)
+                .foregroundStyle(level == .on ? .white : SPARCTheme.muted)
+                .lineLimit(1).minimumScaleFactor(0.8)
         }
-        .padding(.horizontal, 12).padding(.vertical, 13)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .sparcSurface(radius: 20)
-        .accessibilityElement(children: .combine)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label), \(level.spoken)")
+        .accessibilityHint(hint ?? "")
+    }
+
+    @ViewBuilder private var badge: some View {
+        let mark: String? = switch level {
+        case .on: "checkmark"
+        case .warn: "exclamationmark"
+        case .off: "xmark"
+        case .pending: "ellipsis"
+        case .unknown: nil
+        }
+        if let mark {
+            Image(systemName: mark).font(.system(size: 9.5, weight: .heavy))
+                .foregroundStyle(level == .on || level == .warn ? SPARCTheme.onSpark : .white)
+                .frame(width: 22, height: 22)
+                .background(level == .on ? SPARCTheme.spark : level == .warn ? SPARCTheme.warning : Color(white: 0.3), in: Circle())
+                .overlay(Circle().stroke(SPARCTheme.background, lineWidth: 2.5))
+        }
     }
 }

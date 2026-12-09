@@ -163,7 +163,7 @@ struct RoutineSetupForm: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("I leave on").sparcFont(12.5, weight: .semibold).foregroundStyle(SPARCTheme.muted)
+            Text("Days").sparcFont(12.5, weight: .semibold).foregroundStyle(SPARCTheme.muted)
                 .padding(.top, 4)
             RoutineDayPresets(days: $days, identifier: "onboarding.days").padding(.top, 8)
             HStack(spacing: 6) {
@@ -171,13 +171,10 @@ struct RoutineSetupForm: View {
             }
             .padding(.top, 8)
             divider.padding(.top, 14)
-            row(offersWeekend && weekend != nil ? "Weeknights I plug in around" : "I usually plug in around") {
-                HabitTimePicker(title: "Plug-in time", minutes: $plugInMinutes, identifier: "onboarding.plugIn")
-            }
+            let split = offersWeekend && weekend != nil
+            row { HabitTimePicker(title: split ? "Weeknights, plug in" : "Plug in", minutes: $plugInMinutes, identifier: "onboarding.plugIn") }
             divider
-            row(offersWeekend && weekend != nil ? "Weekdays I leave at" : "I leave in the morning at") {
-                HabitTimePicker(title: "Leave time", minutes: $departureMinutes, identifier: "onboarding.leave")
-            }
+            row { HabitTimePicker(title: split ? "Weekdays, leave" : "Leave", minutes: $departureMinutes, identifier: "onboarding.leave") }
             if offersWeekend {
                 divider
                 WeekendTimesToggle(weekend: $weekend, plugInMinutes: plugInMinutes, departureMinutes: departureMinutes,
@@ -185,13 +182,13 @@ struct RoutineSetupForm: View {
                     .padding(.vertical, 8)
                 if weekend != nil {
                     divider
-                    row("Weekends I plug in around") {
-                        HabitTimePicker(title: "Weekend plug-in time",
+                    row {
+                        HabitTimePicker(title: "Weekends, plug in",
                                         minutes: weekendBinding(\.plugInMinutes), identifier: "onboarding.weekend.plugIn")
                     }
                     divider
-                    row("Weekends I leave at") {
-                        HabitTimePicker(title: "Weekend leave time",
+                    row {
+                        HabitTimePicker(title: "Weekends, leave",
                                         minutes: weekendBinding(\.departureMinutes), identifier: "onboarding.weekend.leave")
                     }
                 }
@@ -219,12 +216,8 @@ struct RoutineSetupForm: View {
 
     private var divider: some View { Rectangle().fill(Color(white: 0.118)).frame(height: 1) }
 
-    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).sparcFont(12.5, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-            content()
-        }
-        .padding(.vertical, 10)
+    private func row<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content().padding(.vertical, 6)
     }
 
     private func dayChip(_ day: Int) -> some View {

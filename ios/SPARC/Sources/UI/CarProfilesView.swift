@@ -8,7 +8,7 @@ struct CarProfilesView: View {
                 Text("Your cars").sparcFont(30, weight: .bold)
                 ChargingCarSwitcher()
                 if store.connectionsIsStale {
-                    Button("Reconnect to your Pi") { Task { await store.refresh() } }.foregroundStyle(SPARCTheme.spark)
+                    Button("Reconnect to your SPARC box") { Task { await store.refresh() } }.foregroundStyle(SPARCTheme.spark)
                 }
             }.padding(16)
         }.background(SPARCTheme.background).navigationTitle("Car profiles")

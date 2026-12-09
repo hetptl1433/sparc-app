@@ -732,7 +732,7 @@ final class AppStoreTests: XCTestCase {
         await client.setFailedOperations(["settings"])
         let switched = await store.sleepCalendar.disconnect(store: store)
         XCTAssertFalse(switched)
-        XCTAssertTrue(store.sleepCalendar.message.contains("Calendar is off on the Pi"))
+        XCTAssertTrue(store.sleepCalendar.message.contains("Calendar is off on your SPARC box"))
         XCTAssertEqual(store.sleepCalendarStatus?.enabled, true, "Do not fabricate canonical state when read-back failed")
         await store.sleepCalendar.refresh(store: store, force: true)
         let updates = await client.sleepWindowUpdates
@@ -998,14 +998,14 @@ final class AppStoreTests: XCTestCase {
         XCTAssertNotNil(store.errorMessage)
         XCTAssertTrue(store.teslaKeyApproved, "A proxy problem is not a reason to approve the key again")
         XCTAssertEqual(TeslaMessage.friendly(store.errorMessage ?? ""),
-                       "SPARC can see your Tesla, but charging control isn't ready on your controller yet. Restart the controller, then try again.")
+                       "SPARC can see your Tesla, but charging control isn't ready on your SPARC box yet. Restart your SPARC box, then try again.")
         // Turning Tesla on while the key is approved but the link is down points at the Pi, not the Tesla app.
         var linkDown=teslaSettings(active:.virtual,ready:false);linkDown.connections?.tesla.keyPaired=true
         await client.setSettings(linkDown);await store.refresh();store.errorMessage=nil
         await store.activateConnection(.tesla)
         XCTAssertEqual(store.activeConnectionMode, .virtual)
         XCTAssertFalse(store.errorMessage?.contains("in the Tesla app") ?? true)
-        XCTAssertTrue(TeslaMessage.friendly(store.errorMessage ?? "").contains("isn't ready on your controller"))
+        XCTAssertTrue(TeslaMessage.friendly(store.errorMessage ?? "").contains("isn't ready on your SPARC box"))
     }
 
     func testPiCommandErrorsAreWordedForOwners() {
@@ -1966,6 +1966,10 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-45), now: now), "Just now")
         XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-125), now: now), "2 min ago")
         XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-7300), now: now), "2 h ago")
+        XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-30 * 3_600), now: now), "Yesterday")
+        XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-4 * 86_400), now: now), "4 days ago")
+        XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-33 * 86_400), now: now), "4 weeks ago")
+        XCTAssertEqual(SPARCFormat.ago(now.addingTimeInterval(-90 * 86_400), now: now), "3 months ago")
     }
 }
 

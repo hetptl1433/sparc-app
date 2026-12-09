@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="1600" version="1.7">
+  <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES"><BuildActionEntries>
+    <BuildActionEntry buildForTesting="NO" buildForRunning="YES" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C6A844DED5AF14DA28A11EDC" BuildableName="SPARC.app" BlueprintName="SPARC" ReferencedContainer="container:SPARC.xcodeproj"/></BuildActionEntry>
+  </BuildActionEntries></BuildAction>
+  <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES"/>
+  <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="YES"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C6A844DED5AF14DA28A11EDC" BuildableName="SPARC.app" BlueprintName="SPARC" ReferencedContainer="container:SPARC.xcodeproj"/></BuildableProductRunnable>
+    <CommandLineArguments>
+      <CommandLineArgument argument="--uitesting" isEnabled="YES"/>
+      <CommandLineArgument argument="--history-interface-test" isEnabled="YES"/>
+      <CommandLineArgument argument="--fake-box" isEnabled="YES"/>
+      <CommandLineArgument argument="--tesla-car 5YJ3E1EA0PF000000,model3,MidnightSilver,Aero18" isEnabled="YES"/>
+      <CommandLineArgument argument="--tesla-routine" isEnabled="YES"/>
+      <CommandLineArgument argument="--fake-wifi lost" isEnabled="NO"/>
+      <CommandLineArgument argument="--fake-wifi off" isEnabled="NO"/>
+      <CommandLineArgument argument="--tesla-state stopped" isEnabled="NO"/>
+      <CommandLineArgument argument="--tesla-state unplugged" isEnabled="NO"/>
+      <CommandLineArgument argument="--tesla-state complete" isEnabled="NO"/>
+      <CommandLineArgument argument="--tesla-state asleep" isEnabled="NO"/>
+      <CommandLineArgument argument="--tesla-state away" isEnabled="NO"/>
+      <CommandLineArgument argument="--slow-controller-requests" isEnabled="NO"/>
+    </CommandLineArguments>
+  </LaunchAction>
+  <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES"/>
+  <AnalyzeAction buildConfiguration="Debug"/>
+  <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="NO"/>
+</Scheme>

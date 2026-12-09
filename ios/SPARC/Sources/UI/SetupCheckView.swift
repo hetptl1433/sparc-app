@@ -1,18 +1,22 @@
 import SwiftUI
 
-/// One line of Check my setup: what works, and for anything that doesn't, the next step.
+/// What each Connection icon stands for: what works, and for anything that doesn't, the next step
+/// (VoiceOver reads it as the icon's hint).
 struct SetupCheck: Equatable, Identifiable {
     enum State: Equatable { case ok, todo, waiting, optional }
-    enum Fix: Equatable { case box, tesla, plug }
+    enum Fix: Equatable { case box, wifi, tesla, plug }
     let id: String
     let title: String
     let detail: String
     let state: State
     let fix: Fix?
 
-    /// The checks for a test owner, from what the app already knows. Nothing here talks to the box.
+    /// The checks, from what the app already knows. Nothing here talks to the box.
+    /// `wifi` is what the box last said about its network (nil when unknown or a box that keeps its own settings);
+    /// `clockOffset` is how far its clock is off, which shows a box with no internet whatever it says.
     static func items(paired: Bool, reachable: Bool, boxName: String?, transport: String,
-                      connections: ControllerConnections?, connectionsStale: Bool) -> [SetupCheck] {
+                      connections: ControllerConnections?, connectionsStale: Bool,
+                      wifi: ControllerStatus.WiFi? = nil, clockOffset: TimeInterval? = nil) -> [SetupCheck] {
         var items: [SetupCheck] = []
         if !paired {
             items.append(.init(id: "box", title: "SPARC box", detail: "Not connected yet. Connect it with the code 0000.",
@@ -24,6 +28,17 @@ struct SetupCheck: Equatable, Identifiable {
         } else {
             items.append(.init(id: "box", title: "SPARC box", detail: "Connected · \(boxName ?? "SPARC") over \(transport)",
                                state: .ok, fix: .box))
+        }
+        if paired, reachable, let wifi {
+            if !wifi.needsNetwork(clockOffset: clockOffset) {
+                items.append(.init(id: "wifi", title: "Wi-Fi", detail: "On \(wifi.ssid ?? "your network")", state: .ok, fix: .wifi))
+            } else if wifi.connected, let name = wifi.ssid {
+                items.append(.init(id: "wifi", title: "Wi-Fi", detail: "On \(name), but no internet. Check your router, or tap to change network.",
+                                   state: .todo, fix: .wifi))
+            } else {
+                items.append(.init(id: "wifi", title: "Wi-Fi", detail: "Not on Wi-Fi, so no electricity prices. Tap to set it up.",
+                                   state: .todo, fix: .wifi))
+            }
         }
 
         guard paired, let connections, !(connectionsStale && !reachable) else {
@@ -64,120 +79,5 @@ struct SetupCheck: Equatable, Identifiable {
                                state: .todo, fix: .plug))
         }
         return items
-    }
-
-    /// "Everything works", or how many steps are left. Optional items don't count.
-    static func summary(_ items: [SetupCheck]) -> String {
-        let left = items.filter { $0.state == .todo || $0.state == .waiting }.count
-        return left == 0 ? "Everything works" : (left == 1 ? "1 thing left" : "\(left) things left")
-    }
-}
-
-/// Check my setup: the SPARC box, Tesla and the smart plug in one place, each with its next step.
-struct SetupCheckView: View {
-    @EnvironmentObject private var store: AppStore
-    @EnvironmentObject private var manager: ProvisioningManager
-    @State private var checking = false
-
-    private var items: [SetupCheck] {
-        let controller = manager.savedController
-        return SetupCheck.items(paired: store.isDemo || controller != nil, reachable: store.isControllerConnected,
-                                boxName: store.isDemo ? "SPARC demo" : controller?.bluetoothName,
-                                transport: controller?.bluetoothPeripheralID != nil ? "Bluetooth" : "Wi-Fi",
-                                connections: store.connections, connectionsStale: store.connectionsIsStale)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Check my setup").sparcFont(30, weight: .bold).accessibilityAddTraits(.isHeader)
-                Text(SetupCheck.summary(items)).sparcFont(15, weight: .semibold)
-                    .foregroundStyle(SetupCheck.summary(items) == "Everything works" ? SPARCTheme.spark : SPARCTheme.warning)
-                    .accessibilityIdentifier("setupCheck.summary")
-                VStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        if index > 0 { Rectangle().fill(Color(white: 0.11)).frame(height: 1) }
-                        row(item)
-                    }
-                }
-                .sparcSurface(radius: 22)
-                SPARCActionButton(title: checking ? "Checking…" : "Check again", symbol: "arrow.clockwise",
-                                  kind: .tinted, height: 48, busy: checking) {
-                    Task { await check() }
-                }
-                .disabled(checking || store.busy)
-                .accessibilityIdentifier("setupCheck.again")
-                Text("Tesla and the smart plug are set up from your phone. You never need a computer.")
-                    .sparcFont(12.5).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(16).padding(.bottom, 24)
-            .frame(maxWidth: 640).frame(maxWidth: .infinity)
-        }
-        .background(SPARCTheme.background).scrollIndicators(.hidden)
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await check() }
-    }
-
-    @ViewBuilder private func row(_ item: SetupCheck) -> some View {
-        if let fix = item.fix {
-            NavigationLink { destination(fix) } label: { line(item, chevron: true) }
-                .buttonStyle(SPARCPressStyle())
-                .accessibilityIdentifier("setupCheck.\(item.id)")
-        } else {
-            line(item, chevron: false).accessibilityIdentifier("setupCheck.\(item.id)")
-        }
-    }
-
-    private func line(_ item: SetupCheck, chevron: Bool) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: symbol(item.state)).font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(color(item.state)).frame(width: 28).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).sparcFont(15, weight: .semibold)
-                Text(item.detail).sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if chevron {
-                Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color(white: 0.43)).accessibilityHidden(true)
-            }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 14)
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-
-    @ViewBuilder private func destination(_ fix: SetupCheck.Fix) -> some View {
-        switch fix {
-        case .box: if manager.savedController == nil { ControllerSetupView() } else { ConnectionView() }
-        case .tesla: TeslaConnectionSetupView()
-        case .plug: SmartPlugSettingsView()
-        }
-    }
-
-    private func symbol(_ state: SetupCheck.State) -> String {
-        switch state {
-        case .ok: "checkmark.circle.fill"
-        case .todo: "exclamationmark.circle.fill"
-        case .waiting: "clock.fill"
-        case .optional: "circle.dashed"
-        }
-    }
-
-    private func color(_ state: SetupCheck.State) -> Color {
-        switch state {
-        case .ok: SPARCTheme.spark
-        case .todo: SPARCTheme.warning
-        case .waiting, .optional: SPARCTheme.muted
-        }
-    }
-
-    private func check() async {
-        guard !checking else { return }
-        checking = true
-        defer { checking = false }
-        await store.refresh()
     }
 }

@@ -9,23 +9,37 @@ struct SPARCRootView: View {
     @State private var selectedTab: SPARCTab = .home
     @State private var sheet: HomeSheet?
     @State private var tabBarTop: CGFloat?
+    /// Shown once the box is connected, then kept until finished even if the link drops.
+    @State private var catchingUp = false
+    /// Finished in this launch: Home opens even when a test launch asks for setup.
+    @State private var finishedSetup = false
     @Environment(\.openURL) private var openURL
+
+    private func startCatchUpWhenConnected() {
+        guard !catchingUp, store.isControllerConnected,
+              OnboardingState.showsCatchUp(done: onboardingDone, aboutYou: askedAboutYou, demo: store.isDemo,
+                                           paired: provisioning.savedController != nil) else { return }
+        catchingUp = true
+    }
 
     var body: some View {
         Group {
             // First launch (and after the SPARC box is removed) shows setup instead of an empty, offline Home.
-            if OnboardingState.shows(done: onboardingDone, demo: store.isDemo) {
-                OnboardingView { selectedTab = .home; onboardingDone = true; askedAboutYou = true }
+            if !finishedSetup, OnboardingState.shows(done: onboardingDone, demo: store.isDemo) {
+                OnboardingView { finishedSetup = true; selectedTab = .home; onboardingDone = true; askedAboutYou = true }
                     .transition(.opacity)
-            } else if OnboardingState.showsCatchUp(done: onboardingDone, aboutYou: askedAboutYou, demo: store.isDemo,
-                                                   paired: provisioning.savedController != nil) {
-                // Set up before this version: just your name and home, once.
-                OnboardingView(catchUp: true) { selectedTab = .home; askedAboutYou = true }
+            } else if catchingUp {
+                // Set up before this version: just your name and home, once, after the box is connected.
+                OnboardingView(catchUp: true) { selectedTab = .home; askedAboutYou = true; catchingUp = false }
                     .transition(.opacity)
             } else {
                 mainBody
             }
         }
+        .onAppear(perform: startCatchUpWhenConnected)
+        .onChange(of: store.isControllerConnected) { _, _ in startCatchUpWhenConnected() }
+        // Setup starting over (the box was forgotten or given away) shows again.
+        .onChange(of: onboardingDone) { _, done in if !done { finishedSetup = false } }
         .onChange(of: provisioning.savedController == nil) { _, removed in
             if removed && onboardingDone { OnboardingState.reset() }
         }
@@ -52,6 +66,7 @@ struct SPARCRootView: View {
                         HomeView(onSettings: { selectedTab = .settings },
                                  onSchedule: { sheet = .schedule },
                                  onConnection: { sheet = .connection },
+                                 onBoxWiFi: { sheet = .boxWiFi },
                                  onCharge: { selectedTab = .charge },
                                  onInsights: { selectedTab = .insights },
                                  onPlan: { selectedTab = .plan })
@@ -107,6 +122,7 @@ struct SPARCRootView: View {
                     case .schedule: CurrentScheduleView()
                     case .prices: PricesView()
                     case .connection: ConnectionView()
+                    case .boxWiFi: ConnectionView(opensWiFi: true)
                     }
                 }
                 .toolbar {
@@ -243,7 +259,7 @@ private enum SPARCTab: String, CaseIterable, Identifiable {
 }
 
 private enum HomeSheet: String, Identifiable {
-    case schedule, prices, connection, cars
+    case schedule, prices, connection, boxWiFi, cars
     var id: String { rawValue }
 }
 
@@ -276,6 +292,8 @@ private struct HomeView: View {
     var onSettings: () -> Void
     var onSchedule: () -> Void
     var onConnection: () -> Void
+    /// The box's Wi-Fi & Status page, inside Connection.
+    var onBoxWiFi: () -> Void
     var onCharge: () -> Void
     var onInsights: () -> Void
     var onPlan: () -> Void
@@ -298,6 +316,9 @@ private struct HomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     header
                     pillRow.padding(.top, 10)
+                    if boxOffline {
+                        boxOfflineCard.padding(.top, 10).transition(.opacity.combined(with: .move(edge: .top)))
+                    }
                     hero.padding(.top, 10)
                     // SPARC's question about the Tesla's latest plug-in. Your plug-in time lives in the weekly routine.
                     if let question = store.chargingQuestion {
@@ -308,6 +329,7 @@ private struct HomeView: View {
                     tiles.padding(.top, 10)
                     planCard.padding(.top, 10)
                 }
+                .animation(.snappy, value: boxOffline)
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 16)
@@ -327,6 +349,53 @@ private struct HomeView: View {
         .task(id: tesla != nil) {
             if tesla != nil, store.chargingHabits == nil { await store.refreshChargingHabits() }
         }
+        .task(id: provisioning.savedController?.bluetoothPeripheralID) {
+            // The box's Wi-Fi comes from its status over Bluetooth. Read it once, after Home's own refresh.
+            guard !store.isDemo, provisioning.savedController?.bluetoothPeripheralID != nil,
+                  provisioning.controllerStatus == nil else { return }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, store.isControllerConnected, provisioning.controllerStatus == nil else { return }
+            await provisioning.refreshStatus()
+        }
+    }
+
+    /// The box answers this phone but can't reach the internet, so prices and remote features stop.
+    private var boxOffline: Bool {
+        guard !store.isDemo, !notConnected, !store.isReconnecting else { return false }
+        if store.controllerClockOffset != nil { return true }
+        guard provisioning.savedController?.bluetoothPeripheralID != nil, let wifi = provisioning.controllerStatus?.wifi else { return false }
+        return wifi.needsNetwork(clockOffset: nil)
+    }
+
+    /// On a network that doesn't reach the internet, rather than on no network at all.
+    private var boxOnWiFi: Bool {
+        store.controllerClockOffset != nil && provisioning.controllerStatus?.wifi?.needsNetwork(clockOffset: nil) != true
+    }
+
+    private var boxOfflineCard: some View {
+        Button(action: onBoxWiFi) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "wifi.exclamationmark").font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SPARCTheme.warning).padding(.top, 1)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(boxOnWiFi ? "SPARC box has no internet" : "SPARC box has no Wi-Fi").sparcFont(14.5, weight: .semibold)
+                    Text(boxOnWiFi ? "Check your Wi-Fi" : "Set up Wi-Fi").sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").foregroundStyle(SPARCTheme.tertiary).padding(.top, 1)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sparcSurface(radius: 20)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .foregroundStyle(.white)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens connection details")
+        .accessibilityIdentifier("home.boxOffline")
     }
 
     /// A very soft brand-green wash in the top-left corner of the page.
@@ -551,7 +620,7 @@ private struct HomeView: View {
         }
         let target = store.displayedTarget
         let ready = store.displayedReadyTime
-        guard target != "—" else { return "Waiting for your controller" }
+        guard target != "—" else { return "Waiting for your SPARC box" }
         if ready == "—" || ready == "Not scheduled" { return "Target \(target)" }
         return "Target \(target) · ready by \(ready)"
     }
@@ -844,7 +913,7 @@ private struct HomeView: View {
         .buttonStyle(SPARCPressStyle())
         .accessibilityLabel(title)
         .accessibilityValue(chip)
-        .accessibilityHint(state == .offline ? "Opens controller connection" : "Opens the Charge tab")
+        .accessibilityHint(state == .offline ? "Opens SPARC box connection" : "Opens the Charge tab")
         .accessibilityIdentifier("home.chargeDetails")
     }
 

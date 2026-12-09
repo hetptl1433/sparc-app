@@ -215,13 +215,13 @@ struct InsightsView: View {
             if store.records.isEmpty {
                 totalSection(data, empty: true)
                 metricChips
-                emptyCard(symbol: "chart.xyaxis.line", title: "Your story starts with a charge.")
+                emptyCard(symbol: "chart.xyaxis.line", title: "No data yet")
                     .padding(.top, 8)
             } else {
                 totalSection(data, empty: false)
                 metricChips
                 if data.records.isEmpty {
-                    emptyCard(symbol: "moon.stars", title: "No charges \(period.word) yet.")
+                    emptyCard(symbol: "moon.stars", title: "No data \(period.word) yet")
                         .padding(.top, 8)
                 } else {
                     chartCard(data)
@@ -797,7 +797,6 @@ struct SettingsView: View {
             vehicleCard.padding(.top, 12)
             sectionLabel("Connection")
             connectionRow
-            setupCheckRow.padding(.top, 10)
             sectionLabel("Your car")
             chargingConnectionsCard
             sectionLabel("Charging")
@@ -949,16 +948,15 @@ struct SettingsView: View {
         case .notPaired:
             Button { showNewBox = true } label: {
                 connectionLabel(title: "Connect your SPARC box",
-                                subtitle: "Set it up in about a minute",
+                                subtitle: "Not set up",
                                 subtitleColor: SPARCTheme.muted, dot: nil, bluetooth: true)
             }
             .buttonStyle(SPARCPressStyle())
             .accessibilityIdentifier("settings.connectController")
         case .connected(let viaBluetooth):
-            let how = viaBluetooth ? "Bluetooth" : "your home network"
             NavigationLink { ConnectionView() } label: {
                 connectionLabel(title: store.boxName,
-                                subtitle: "\(controllerLabel)Connected · \(how)",
+                                subtitle: "\(controllerLabel)Connected",
                                 subtitleColor: SPARCTheme.mint, dot: SPARCTheme.spark, bluetooth: viaBluetooth)
             }
             .buttonStyle(SPARCPressStyle())
@@ -974,7 +972,7 @@ struct SettingsView: View {
         case .offline:
             NavigationLink { ConnectionView() } label: {
                 connectionLabel(title: store.boxName,
-                                subtitle: "\(controllerLabel)Can't reach it · SPARC keeps trying",
+                                subtitle: "\(controllerLabel)Not connected",
                                 subtitleColor: SPARCTheme.warning, dot: SPARCTheme.warning, bluetooth: true)
             }
             .buttonStyle(SPARCPressStyle())
@@ -982,7 +980,7 @@ struct SettingsView: View {
         case .standby:
             NavigationLink { ConnectionView() } label: {
                 connectionLabel(title: store.boxName,
-                                subtitle: "\(controllerLabel)Paired · not in use",
+                                subtitle: "\(controllerLabel)Not in use",
                                 subtitleColor: SPARCTheme.muted, dot: Color(white: 0.6), bluetooth: true)
             }
             .buttonStyle(SPARCPressStyle())
@@ -993,17 +991,17 @@ struct SettingsView: View {
     private func connectionLabel(title: String, subtitle: String, subtitleColor: Color, dot: Color?, bluetooth: Bool) -> some View {
         HStack(spacing: 14) {
             ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(dot == nil ? Color(white: 0.086) : SPARCTheme.spark.opacity(0.12))
                 if bluetooth {
                     BluetoothRune()
-                        .stroke(SPARCTheme.spark, style: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
-                        .frame(width: 20, height: 20)
+                        .stroke(SPARCTheme.spark, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                        .frame(width: 18, height: 18)
                 } else {
-                    Image(systemName: "wifi").font(.system(size: 17, weight: .semibold)).foregroundStyle(SPARCTheme.spark)
+                    Image(systemName: "wifi").font(.system(size: 16, weight: .semibold)).foregroundStyle(SPARCTheme.spark)
                 }
             }
-            .frame(width: 42, height: 42)
+            .frame(width: 36, height: 36)
             .overlay(alignment: .topTrailing) {
                 if let dot {
                     Circle().fill(dot).frame(width: 10, height: 10)
@@ -1013,7 +1011,7 @@ struct SettingsView: View {
             }
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).sparcFont(15.5, weight: .semibold)
+                Text(title).sparcFont(15, weight: .semibold)
                 Text(subtitle).sparcFont(12.5).foregroundStyle(subtitleColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1075,7 +1073,7 @@ struct SettingsView: View {
     }
     private var smartPlugSubtitle: String {
         let address = store.connections?.smartPlug.address ?? ""
-        return address.isEmpty ? "Not set up · Shelly Plug US Gen4" : address
+        return address.isEmpty ? "Not set up" : address
     }
     private var showsVirtualCar: Bool {
         showsDeveloper || store.isDemo || store.selectedCarProfile == "virtual"
@@ -1180,16 +1178,6 @@ struct SettingsView: View {
 
     private var divider: some View { Rectangle().fill(Color(white: 0.11)).frame(height: 1) }
 
-    /// Check my setup: the box, Tesla and the smart plug at a glance, for an owner setting SPARC up alone.
-    private var setupCheckRow: some View {
-        NavigationLink { SetupCheckView() } label: {
-            menuRow(symbol: "checklist", title: "Check my setup", subtitle: "SPARC box, Tesla and smart plug")
-        }
-        .buttonStyle(SPARCPressStyle())
-        .sparcSurface(radius: 22)
-        .accessibilityIdentifier("settings.setupCheck")
-    }
-
     private func menuRow(symbol: String, title: String, subtitle: String, trailing: String = "chevron.right") -> some View {
         HStack(spacing: 14) {
             Image(systemName: symbol).font(.system(size: 16, weight: .semibold))
@@ -1199,8 +1187,10 @@ struct SettingsView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).sparcFont(15, weight: .semibold)
-                Text(subtitle).sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !subtitle.isEmpty {
+                    Text(subtitle).sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 8)
             Image(systemName: trailing).font(.system(size: 13, weight: .bold))
@@ -1300,7 +1290,7 @@ private struct VirtualCarSettingsView: View {
         InsightsSettingsPage(bottomInset: 40) {
             insightsPageTitle("Virtual Car")
             if let current = store.connections?.virtual {
-                Text("\(store.connectionsIsStale ? "Last recorded" : "Controller now"): \(current.model.title), \(SPARCFormat.decimal(current.batteryPercent))% · \(current.pluggedIn ? "plugged in" : "unplugged")")
+                Text("\(store.connectionsIsStale ? "Last recorded" : "SPARC box now"): \(current.model.title), \(SPARCFormat.decimal(current.batteryPercent))% · \(current.pluggedIn ? "plugged in" : "unplugged")")
                     .sparcFont(14, weight: .semibold).foregroundStyle(SPARCTheme.spark).padding(.top, 16)
                 VStack(alignment: .leading, spacing: 20) {
                     Picker("Vehicle model", selection: Binding(get: { model }, set: { model = $0; edited = true; saved = false })) {
@@ -1338,7 +1328,7 @@ private struct VirtualCarSettingsView: View {
                 }.sparcFont(14).padding(16).sparcSurface(radius: 22).padding(.top, 16)
                     .disabled(store.busy || store.connectionsIsStale)
             } else {
-                Text("Connect to the Pi to edit.")
+                Text("Connect to your SPARC box to edit.")
                     .sparcFont(14).foregroundStyle(SPARCTheme.muted).padding(.top, 16)
             }
             ConnectionSetupError()
@@ -1359,6 +1349,7 @@ private struct VirtualCarSettingsView: View {
 
 struct SmartPlugSettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var manager: ProvisioningManager
     @State private var address = ""
     @State private var password = ""
     @State private var vehicleSource: VehicleDataSource = .virtual
@@ -1388,10 +1379,12 @@ struct SmartPlugSettingsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 TextField("Local IP address or .local name", text: Binding(get: { address }, set: { address = $0; edited = true }))
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .sparcFieldBox()
                     .accessibilityIdentifier("smartPlug.address")
                 SecureField("Local plug password (if enabled)", text: $password)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
                     .focused($passwordFocused)
+                    .sparcFieldBox()
                     .accessibilityIdentifier("smartPlug.password")
                 if needsPassword {
                     Text("This plug has a password. Enter it, then tap Save and check plug.")
@@ -1407,7 +1400,7 @@ struct SmartPlugSettingsView: View {
                     Text("Connect Tesla first (Settings › Tesla).").foregroundStyle(SPARCTheme.warning)
                 }
                 if newerData {
-                    Text("Plug changed on the Pi. Your edits are kept.").foregroundStyle(SPARCTheme.warning)
+                    Text("Plug changed on your SPARC box. Your edits are kept.").foregroundStyle(SPARCTheme.warning)
                     Button("Reload current plug settings") { load() }.foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
                 }
                 SPARCActionButton(title: "Save and check plug", symbol: "powerplug", kind: .primary, height: 52, busy: store.busy) {
@@ -1441,17 +1434,19 @@ struct SmartPlugSettingsView: View {
                             .accessibilityIdentifier("smartPlug.followVirtual")
                     }
                     if plug.verified == true, plug.followVirtual == nil, store.profileConnectionMode == .virtual {
-                        Text("Update your Pi to enable virtual-car following.").foregroundStyle(SPARCTheme.warning)
+                        Text("Update your SPARC box to enable virtual-car following.").foregroundStyle(SPARCTheme.warning)
                     }
                     if plug.verified == true, store.profileConnectionMode == .virtual, plug.followVirtual == true {
                         Text("Following the virtual car").foregroundStyle(SPARCTheme.muted)
-                    } else {
+                    } else if plug.verified == true {
+                        // Only a checked plug offers outlet controls, and they dim while they can't be used.
+                        let unavailable = store.busy || store.connectionsIsStale
                         HStack {
                             Button("Turn outlet on") { Task { await store.setSmartPlugPower(on: true) } }
                             Spacer()
                             Button("Turn outlet off") { Task { await store.setSmartPlugPower(on: false) } }
-                        }.foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
-                            .disabled(store.busy || store.connectionsIsStale || plug.verified != true)
+                        }.foregroundStyle(SPARCTheme.spark).opacity(unavailable ? 0.4 : 1).frame(minHeight: 44)
+                            .disabled(unavailable)
                     }
                 }.sparcFont(13).frame(maxWidth: .infinity, alignment: .leading).padding(16).sparcSurface(radius: 22).padding(.top, 16)
             }
@@ -1468,8 +1463,21 @@ struct SmartPlugSettingsView: View {
     /// Find plugs: the SPARC box looks on its own Wi-Fi, and the owner taps one to pair it.
     private var findCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Put the plug on the same Wi-Fi as your SPARC box in the Shelly app. Then SPARC can find it.")
-                .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            if let wifi = manager.controllerStatus?.wifi, wifi.needsNetwork(clockOffset: nil) {
+                NavigationLink { ControllerStatusView() } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("Your SPARC box isn't on Wi-Fi yet, so it can't find plugs. Set up its Wi-Fi first.")
+                            .sparcFont(13).foregroundStyle(SPARCTheme.warning).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").foregroundStyle(SPARCTheme.tertiary).accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(SPARCPressStyle())
+            } else {
+                Text(manager.controllerStatus?.wifi?.ssid.map { "In the Shelly app, put the plug on \($0), the same Wi-Fi as your SPARC box. Then SPARC can find it." }
+                     ?? "Put the plug on the same Wi-Fi as your SPARC box in the Shelly app. Then SPARC can find it.")
+                    .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+            }
             SPARCActionButton(title: store.findingPlugs ? "Looking for plugs…" : "Find plugs", symbol: "magnifyingglass",
                               kind: .tinted, height: 48, busy: store.findingPlugs) {
                 Task { if let plugs = await store.findSmartPlugs() { found = plugs } }
@@ -1546,7 +1554,7 @@ struct SmartPlugSettingsView: View {
     }
 }
 
-private struct TeslaCarSettingsView: View {
+struct TeslaCarSettingsView: View {
     var body: some View {
         TeslaConnectionSetupView()
             .navigationBarTitleDisplayMode(.inline)
@@ -1887,13 +1895,13 @@ private struct PrivacyInformationView: View {
         InsightsSettingsPage(bottomInset: 40) {
             insightsPageTitle("Your home.\nYour data.")
             VStack(alignment: .leading, spacing: 0) {
-                privacyItem("Bluetooth", "Find and pair your Pi.")
+                privacyItem("Bluetooth", "Find and pair your SPARC box.")
                 privacyDivider
-                privacyItem("Local network", "Reach your Pi over home Wi-Fi.")
+                privacyItem("Local network", "Reach your SPARC box over home Wi-Fi.")
                 privacyDivider
                 privacyItem("Pairing key", "Stored in the iPhone Keychain.")
                 privacyDivider
-                privacyItem("Optional Tesla account", "You sign in with Tesla. Authorization tokens are stored on your Pi.")
+                privacyItem("Optional Tesla account", "You sign in with Tesla. Authorization tokens are stored on your SPARC box.")
             }
             .sparcSurface(radius: 22)
             .padding(.top, 12)
@@ -1924,72 +1932,450 @@ private struct PrivacyInformationView: View {
     UIApplication.shared.open(url)
 }
 
-/// Everything about the paired Pi in one place, and where its Wi-Fi is set up.
-struct ControllerStatusView: View {
+/// The one step that opens Wi-Fi setup on a box that won't take a new network now. Older boxes take one only
+/// while offline or for ten minutes after they start, so a restart opens it again. This asks the box every few
+/// seconds whether it is back; the picker showing it lists networks as soon as setup opens.
+struct WiFiRestartSteps: View {
+    @EnvironmentObject private var manager: ProvisioningManager
+    var onCancel: (() -> Void)? = nil
+    @State private var started = Date()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Unplug your SPARC box for 10 seconds, then plug it back in.")
+                .sparcFont(14.5, weight: .semibold)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 12)
+            HStack(spacing: 10) {
+                ProgressView().tint(SPARCTheme.spark)
+                Text("Waiting for your SPARC box…").sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                Spacer(minLength: 8)
+                if let onCancel {
+                    Button("Cancel", action: onCancel)
+                        .sparcFont(13.5, weight: .semibold)
+                        .foregroundStyle(SPARCTheme.spark)
+                        .accessibilityIdentifier("status.cancelRestart")
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                if context.date.timeIntervalSince(started) > 180 {
+                    Text("Still waiting? Check its light is on and Bluetooth is on.")
+                        .sparcFont(12.5).foregroundStyle(SPARCTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 10)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("status.restartForWiFi")
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                await manager.refreshStatus()
+            }
+        }
+    }
+}
+
+/// A Wi-Fi progress or result line; failures read as errors.
+struct WiFiNotice: View {
+    let text: String
+    let isError: Bool
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            if isError {
+                Image(systemName: "exclamationmark.circle").foregroundStyle(SPARCTheme.dangerText).accessibilityHidden(true)
+            }
+            Text(text).sparcFont(12.5).foregroundStyle(isError ? SPARCTheme.dangerText : SPARCTheme.sparkText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// A network the owner tapped: nil is "Other…", where they type its name.
+struct WiFiJoinTarget: Identifiable, Equatable {
+    let ssid: String?
+    var id: String { ssid ?? "" }
+}
+
+/// The box's Wi-Fi, laid out like iPhone Settings › Wi-Fi: the network it is on, then the networks it sees.
+/// Tapping one asks for its password in a sheet. Setup and Wi-Fi & Status both use it, so switching networks
+/// works the same everywhere, including on a box that already has one.
+struct BoxWiFiPicker: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
-    @State private var ssid = ""
-    @State private var password = ""
-    @State private var changingWiFi = false
-    @FocusState private var passwordFocused: Bool
+    /// After the box confirms it joined a network.
+    var onJoined: (String) -> Void = { _ in }
+    /// The owner asked to pick a network (or the box has none): show the list, or the restart step first.
+    @State private var choosing = false
+    @State private var joining: WiFiJoinTarget?
 
     private var status: ControllerStatus? { manager.controllerStatus }
     private var wifi: ControllerStatus.WiFi? { status?.wifi }
+    private var needsWiFi: Bool { wifi?.needsNetwork(clockOffset: store.controllerClockOffset) ?? false }
+    private var current: String? { wifi.flatMap { $0.connected ? $0.ssid : nil } }
+    private var others: [ControllerWiFiNetwork] { manager.wifiNetworks.filter { $0.ssid != current } }
+    /// The box won't take a network now and the owner wants one (or it has none): show the restart step.
+    private var restarting: Bool {
+        guard let wifi, !wifi.canSetUp else { return false }
+        return choosing || needsWiFi
+    }
+    /// On a network already: just that network until the owner asks for another.
+    private var listsNetworks: Bool { wifi?.canSetUp == true && (current == nil || choosing) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            group { currentRow }
+            if wifi != nil {
+                if listsNetworks {
+                    networks
+                } else if restarting {
+                    group { WiFiRestartSteps(onCancel: needsWiFi ? nil : { choosing = false }) }
+                        .padding(.top, 12)
+                } else {
+                    // Always offered: a box set up on one network and moved to another must never be stuck on it.
+                    group {
+                        Button {
+                            choosing = true
+                            if wifi?.canSetUp == true, manager.wifiNetworks.isEmpty, !manager.wifiBusy {
+                                Task { await manager.scanWiFi() }
+                            }
+                        } label: {
+                            row { Text("Choose another network…").foregroundStyle(SPARCTheme.spark) }
+                        }
+                        .buttonStyle(SPARCPressStyle())
+                        .accessibilityIdentifier("status.changeWiFi")
+                    }
+                    .padding(.top, 12)
+                }
+            }
+            if joining == nil, let notice = manager.wifiNotice {
+                WiFiNotice(text: notice, isError: manager.wifiNoticeIsError)
+                    .padding(.horizontal, 4).padding(.top, 10)
+                    .accessibilityIdentifier("status.wifiNotice")
+            }
+        }
+        .sheet(item: $joining) { target in
+            WiFiJoinSheet(network: target.ssid) { name in
+                manager.clearWiFiNotice()
+                choosing = false
+                onJoined(name)
+            } onSetupClosed: {
+                choosing = true
+            }
+        }
+        .task(id: wifi?.canSetUp) {
+            // Setup is open (the box started in the last ten minutes, or is back from a restart):
+            // list what it sees without another tap.
+            guard wifi?.canSetUp == true else { return }
+            if manager.wifiNetworks.isEmpty, !manager.wifiBusy { Task { await manager.scanWiFi() } }
+        }
+        .task(id: manager.wifiSetupClosesAt) {
+            // Read status again just after setup closes, so the list gives way by itself.
+            guard let closes = manager.wifiSetupClosesAt else { return }
+            let wait = closes.timeIntervalSinceNow + 2
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            guard !Task.isCancelled else { return }
+            await manager.refreshStatus()
+        }
+        .sensoryFeedback(trigger: manager.wifiJoinOutcome) { _, outcome in outcome.map { $0.joined ? .success : .error } }
+    }
+
+    // MARK: Rows
+
+    @ViewBuilder private var currentRow: some View {
+        if let status {
+            if let current {
+                row {
+                    Image(systemName: "checkmark").font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(SPARCTheme.spark).frame(width: 18)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(current).sparcFont(15.5, weight: .semibold).lineLimit(1)
+                        if store.controllerClockOffset != nil {
+                            Text("No internet connection").sparcFont(12.5).foregroundStyle(SPARCTheme.warning)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    signal(nil)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("status.wifi")
+            } else if status.wifi == nil {
+                row { Text("This box keeps its own network settings.").foregroundStyle(SPARCTheme.muted) }
+            } else {
+                row {
+                    Image(systemName: "wifi.slash").font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(SPARCTheme.warning).frame(width: 18)
+                        .accessibilityHidden(true)
+                    Text("Not connected").foregroundStyle(SPARCTheme.muted)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("status.wifi")
+            }
+        } else if manager.statusWorking {
+            row {
+                ProgressView().tint(SPARCTheme.spark).frame(width: 18)
+                Text("Checking…").foregroundStyle(SPARCTheme.muted)
+                Spacer(minLength: 0)
+            }
+        } else {
+            row {
+                Text("Can't reach your SPARC box").foregroundStyle(SPARCTheme.muted)
+                Spacer(minLength: 8)
+                Button("Try again") { Task { await manager.refreshStatus() } }
+                    .sparcFont(14, weight: .semibold).foregroundStyle(SPARCTheme.spark)
+                    .accessibilityIdentifier("status.retry")
+            }
+        }
+    }
+
+    private var networks: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Networks").sparcFont(12, weight: .semibold).tracking(1).textCase(.uppercase)
+                    .foregroundStyle(SPARCTheme.tertiary)
+                if manager.wifiBusy, joining == nil { ProgressView().controlSize(.small) }
+                Spacer(minLength: 8)
+                Button { Task { await manager.scanWiFi() } } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(manager.wifiBusy ? SPARCTheme.tertiary : SPARCTheme.spark)
+                        .frame(width: 36, height: 32)
+                }
+                .disabled(manager.wifiBusy)
+                .accessibilityLabel("Scan again")
+                .accessibilityIdentifier("status.rescan")
+            }
+            .padding(.leading, 4).padding(.top, 18).padding(.bottom, 4)
+            group {
+                ForEach(others) { network in
+                    Button { joining = WiFiJoinTarget(ssid: network.ssid) } label: {
+                        row {
+                            Color.clear.frame(width: 18, height: 1)
+                            Text(network.ssid).sparcFont(15.5).lineLimit(1)
+                            Spacer(minLength: 8)
+                            signal(network.strength)
+                        }
+                    }
+                    .buttonStyle(SPARCPressStyle())
+                    .accessibilityLabel(network.ssid)
+                    divider
+                }
+                Button { joining = WiFiJoinTarget(ssid: nil) } label: {
+                    row {
+                        Color.clear.frame(width: 18, height: 1)
+                        Text("Other…").sparcFont(15.5)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .buttonStyle(SPARCPressStyle())
+                .accessibilityIdentifier("status.otherNetwork")
+            }
+            .accessibilityIdentifier("status.networks")
+            if let closes = manager.wifiSetupClosesAt {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    let minutes = Int((closes.timeIntervalSince(context.date) / 60).rounded(.up))
+                    if minutes > 0 {
+                        Text("\(minutes) min left to choose a network.")
+                            .sparcFont(12).foregroundStyle(SPARCTheme.tertiary)
+                            .padding(.horizontal, 4).padding(.top, 8)
+                    }
+                }
+                .accessibilityIdentifier("status.wifiTimeLeft")
+            }
+        }
+    }
+
+    // MARK: Building blocks
+
+    private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 0, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sparcSurface(radius: 20)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func row<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 12, content: content)
+            .sparcFont(15.5)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+
+    private var divider: some View {
+        Rectangle().fill(Color(white: 0.11)).frame(height: 1).padding(.leading, 46)
+    }
+
+    /// Lock and signal, like the iPhone's list. Nil strength draws a full signal (the network it is on).
+    private func signal(_ strength: Int?) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.fill").font(.system(size: 11, weight: .semibold))
+            Image(systemName: "wifi", variableValue: strength.map { Double($0) / 100 } ?? 1)
+                .font(.system(size: 15, weight: .semibold))
+        }
+        .foregroundStyle(Color(white: 0.85))
+        .accessibilityHidden(true)
+    }
+}
+
+/// Asks for a network's password, like the iPhone does, and joins it. "Other…" also asks for the name.
+struct WiFiJoinSheet: View {
+    @EnvironmentObject private var manager: ProvisioningManager
+    @Environment(\.dismiss) private var dismiss
+    let network: String?
+    var onJoined: (String) -> Void
+    var onSetupClosed: () -> Void
+    @State private var name = ""
+    @State private var password = ""
+    @State private var showPassword = false
+    @FocusState private var focus: Field?
+    private enum Field { case name, password }
+
+    private var ssid: String { (network ?? name).trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canJoin: Bool { !ssid.isEmpty && password.utf8.count >= 8 && !manager.wifiBusy }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if network == nil {
+                    TextField("Network name", text: $name)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .focused($focus, equals: .name)
+                        .submitLabel(.next).onSubmit { focus = .password }
+                        .sparcFieldBox()
+                        .accessibilityIdentifier("status.ssid")
+                }
+                HStack(spacing: 8) {
+                    Group {
+                        if showPassword { TextField("Password", text: $password) }
+                        else { SecureField("Password", text: $password) }
+                    }
+                    .textContentType(.password)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .privacySensitive()
+                    .focused($focus, equals: .password)
+                    .submitLabel(.join).onSubmit { if canJoin { join() } }
+                    .accessibilityIdentifier("status.password")
+                    Button { showPassword.toggle() } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye").foregroundStyle(SPARCTheme.muted)
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel(showPassword ? "Hide password" : "Show password")
+                }
+                .sparcFont(15)
+                .padding(.leading, 14).padding(.trailing, 6).frame(minHeight: 50)
+                .background(SPARCTheme.control, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SPARCTheme.controlLine, lineWidth: 1))
+                if let notice = manager.wifiNotice {
+                    WiFiNotice(text: notice, isError: manager.wifiNoticeIsError)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("status.wifiNotice")
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 20).padding(.top, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(SPARCTheme.background)
+            .navigationTitle(network ?? "Other Network")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(manager.wifiBusy)
+                        .accessibilityIdentifier("status.cancelWiFi")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if manager.wifiBusy {
+                        ProgressView()
+                    } else {
+                        Button("Join") { join() }
+                            .fontWeight(.semibold)
+                            .disabled(!canJoin)
+                            .accessibilityIdentifier("status.joinWiFi")
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark).tint(SPARCTheme.spark)
+        .presentationDetents([.medium, .large])
+        .presentationBackground(SPARCTheme.background)
+        .interactiveDismissDisabled(manager.wifiBusy)
+        .onAppear { manager.clearWiFiNotice() }
+        .task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            focus = network == nil ? .name : .password
+        }
+        .onDisappear { password = ""; showPassword = false }
+    }
+
+    private func join() {
+        focus = nil
+        let name = ssid
+        Task {
+            if await manager.configureWiFi(ssid: name, password: password) {
+                password = ""
+                dismiss()
+                onJoined(name)
+            } else if manager.controllerStatus?.wifi?.canSetUp == false {
+                // The box's ten minutes ran out: the picker shows the restart step instead of a dead end.
+                dismiss()
+                onSetupClosed()
+            } else {
+                // Keep the password so a typo can be fixed without retyping it.
+                focus = .password
+            }
+        }
+    }
+}
+
+/// The paired box: its Wi-Fi first, like the iPhone's Wi-Fi page, then what the box reports about itself.
+struct ControllerStatusView: View {
+    @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var manager: ProvisioningManager
+
+    private var status: ControllerStatus? { manager.controllerStatus }
 
     var body: some View {
         InsightsSettingsPage(bottomInset: 40) {
-            insightsPageTitle("Status")
+            insightsPageTitle("Wi-Fi & Status")
             if let paired = manager.savedController {
-                if let error = manager.statusError {
-                    statusNote(error, symbol: "exclamationmark.circle", isError: true)
-                        .accessibilityIdentifier("status.error")
-                        .padding(.top, 16)
-                }
-                controllerCard(paired).padding(.top, 20)
                 if paired.bluetoothPeripheralID != nil {
-                    wifiCard.padding(.top, 20)
+                    BoxWiFiPicker().padding(.top, 20)
                 } else {
                     statusNote("Wi-Fi setup needs a Bluetooth pairing.", symbol: "network")
-                        .padding(.top, 12)
+                        .padding(.top, 20)
                 }
-                if !store.isDemo { chargingCard.padding(.top, 20) }
+                boxCard(paired).padding(.top, 8)
             } else {
-                statusNote("No Pi connected.", symbol: "antenna.radiowaves.left.and.right")
-                    .padding(.top, 16)
+                statusNote("No SPARC box connected.", symbol: "antenna.radiowaves.left.and.right")
+                    .padding(.top, 20)
             }
         }
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await manager.refreshStatus() }
         .task { await manager.refreshStatus() }
-        .onDisappear { password = "" }
     }
 
     // MARK: Building blocks
 
-    private func statusNote(_ text: String, symbol: String, isError: Bool = false) -> some View {
+    private func statusNote(_ text: String, symbol: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(isError ? SPARCTheme.danger : SPARCTheme.spark)
+                .foregroundStyle(SPARCTheme.spark)
                 .frame(width: 20).accessibilityHidden(true)
-            Text(text).sparcFont(13.5).foregroundStyle(isError ? SPARCTheme.dangerText : SPARCTheme.muted)
+            Text(text).sparcFont(13.5).foregroundStyle(SPARCTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14).padding(.vertical, 13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isError ? SPARCTheme.danger.opacity(0.08) : SPARCTheme.card,
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .stroke(isError ? SPARCTheme.danger.opacity(0.35) : SPARCTheme.cardLine, lineWidth: 1))
+        .sparcSurface(radius: 18)
         .accessibilityElement(children: .combine)
-    }
-
-    private func sectionHeader(_ title: String, busy: Bool = false) -> some View {
-        HStack(spacing: 10) {
-            SPARCSectionTitle(title: title)
-            if busy { ProgressView().tint(.white) }
-        }
-        .padding(.bottom, 10)
     }
 
     private func statusRow(_ title: String, _ value: String, dot: Color? = nil, divider: Bool = true) -> some View {
@@ -2009,176 +2395,33 @@ struct ControllerStatusView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: Controller
+    // MARK: Box
 
-    private var connectionValue: String {
-        guard let paired = manager.savedController else { return "—" }
-        if paired.bluetoothPeripheralID == nil { return "Home network" }
-        return status != nil && manager.statusError == nil ? "Connected over Bluetooth" : "Bluetooth · not reached"
-    }
+    private var reached: Bool { status != nil && manager.statusError == nil }
 
-    private var connectionDot: Color? {
-        guard let paired = manager.savedController, paired.bluetoothPeripheralID != nil else { return nil }
-        return status != nil && manager.statusError == nil ? SPARCTheme.spark : SPARCTheme.warning
-    }
-
-    private func controllerCard(_ paired: PairedController) -> some View {
+    private func boxCard(_ paired: PairedController) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionHeader("Home controller", busy: manager.statusWorking)
+            HStack(spacing: 8) {
+                Text("SPARC box").sparcFont(12, weight: .semibold).tracking(1).textCase(.uppercase)
+                    .foregroundStyle(SPARCTheme.tertiary)
+                if manager.statusWorking { ProgressView().controlSize(.small) }
+            }
+            .padding(.leading, 4).padding(.top, 18).padding(.bottom, 8)
+            .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
-                statusRow("Controller", paired.bluetoothName)
-                statusRow("Connection", connectionValue, dot: connectionDot)
-                statusRow("Bluetooth on Pi", status.map { $0.bluetooth ? "On" : "Off" } ?? "—")
+                statusRow("Name", paired.bluetoothName)
+                if paired.bluetoothPeripheralID != nil {
+                    statusRow("Bluetooth", reached ? "Connected" : "Not reached",
+                              dot: reached ? SPARCTheme.spark : SPARCTheme.warning)
+                } else {
+                    statusRow("Connection", "Home network")
+                }
                 statusRow("Running for", status.map { SPARCFormat.duration($0.uptimeSeconds / 60) } ?? "—")
-                statusRow("Pi temperature", status?.temperatureC.map { "\(Int($0.rounded()))°C" } ?? "—", divider: false)
+                statusRow("Temperature", status?.temperatureC.map { "\(Int($0.rounded()))°C" } ?? "—", divider: false)
             }
             .padding(.horizontal, 16)
-            .sparcSurface(radius: 24)
+            .sparcSurface(radius: 20)
         }
         .accessibilityIdentifier("status.controller")
-    }
-
-    // MARK: Wi-Fi
-
-    private var wifiCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            sectionHeader("Pi Wi-Fi")
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: wifi?.connected == false ? "wifi.slash" : "wifi")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(wifi?.connected == false ? SPARCTheme.warning : SPARCTheme.spark)
-                        .frame(width: 36, height: 36)
-                        .background(SPARCTheme.control, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .accessibilityHidden(true)
-                    Text(wifiSummary).sparcFont(13.5).foregroundStyle(SPARCTheme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
-                        .accessibilityIdentifier("status.wifi")
-                    Spacer(minLength: 0)
-                }
-                if let wifi {
-                    if wifi.canSetUp && (!wifi.connected || changingWiFi) {
-                        wifiForm
-                    } else if wifi.canSetUp {
-                        SPARCActionButton(title: "Change Wi-Fi network", symbol: "wifi", kind: .secondary,
-                                          height: 52, busy: manager.statusWorking) {
-                            changingWiFi = true
-                            Task { await manager.scanWiFi() }
-                        }
-                        .accessibilityIdentifier("status.changeWiFi")
-                    }
-                }
-                if let notice = manager.wifiNotice {
-                    Text(notice).sparcFont(12.5).foregroundStyle(SPARCTheme.sparkText)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("status.wifiNotice")
-                }
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .sparcSurface(radius: 24)
-        }
-    }
-
-    private var wifiSummary: String {
-        guard let status else { return manager.statusWorking ? "Checking your Pi…" : "Status unavailable." }
-        guard let wifi = status.wifi else { return "This Pi keeps its own network settings." }
-        if wifi.connected { return wifi.ssid.map { "Connected to \($0)." } ?? "Connected to your network." }
-        return "Your Pi isn't on Wi-Fi."
-    }
-
-    private var canJoin: Bool {
-        !ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !manager.statusWorking
-    }
-
-    private var wifiForm: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if manager.wifiNetworks.isEmpty {
-                SPARCActionButton(title: "Find networks near your Pi", symbol: "antenna.radiowaves.left.and.right",
-                                  kind: .secondary, height: 48, busy: manager.statusWorking) {
-                    Task { await manager.scanWiFi() }
-                }
-                .accessibilityIdentifier("status.scan")
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(manager.wifiNetworks.enumerated()), id: \.element.id) { position, network in
-                        if position > 0 { Rectangle().fill(Color(white: 0.11)).frame(height: 1) }
-                        Button { ssid = network.ssid; passwordFocused = true } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "wifi", variableValue: Double(network.strength) / 100)
-                                    .foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
-                                Text(network.ssid).sparcFont(15, weight: .medium).lineLimit(1)
-                                Spacer(minLength: 8)
-                                if ssid == network.ssid {
-                                    Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
-                                        .foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 46)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(SPARCPressStyle())
-                        .foregroundStyle(.white)
-                        .accessibilityAddTraits(ssid == network.ssid ? .isSelected : [])
-                    }
-                }
-                .background(SPARCTheme.control, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SPARCTheme.controlLine, lineWidth: 1))
-            }
-            TextField("Network name", text: $ssid)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .sparcFont(15)
-                .padding(.horizontal, 14).frame(minHeight: 50)
-                .background(SPARCTheme.control, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SPARCTheme.controlLine, lineWidth: 1))
-                .accessibilityIdentifier("status.ssid")
-            SecureField("Wi-Fi password", text: $password)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .sparcFont(15)
-                .padding(.horizontal, 14).frame(minHeight: 50)
-                .background(SPARCTheme.control, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SPARCTheme.controlLine, lineWidth: 1))
-                .focused($passwordFocused)
-                .accessibilityIdentifier("status.password")
-            SPARCActionButton(title: "Connect Pi to Wi-Fi", symbol: "wifi", kind: .primary,
-                              height: 52, busy: manager.statusWorking) {
-                passwordFocused = false
-                let network = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-                let secret = password
-                password = ""
-                Task { if await manager.configureWiFi(ssid: network, password: secret) { changingWiFi = false } }
-            }
-            .disabled(!canJoin)
-            .opacity(canJoin ? 1 : 0.45)
-            .accessibilityIdentifier("status.joinWiFi")
-        }
-    }
-
-    // MARK: Charging
-
-    private var chargingDot: Color {
-        switch store.snapshot.state {
-        case .charging: return SPARCTheme.spark
-        case .offline: return SPARCTheme.warning
-        case .waiting, .paused, .complete, .unplugged: return Color(white: 0.6)
-        }
-    }
-
-    private var chargingCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            sectionHeader("Charging")
-            VStack(spacing: 0) {
-                statusRow("Now", store.snapshot.state.displayTitle, dot: chargingDot)
-                statusRow("Battery", store.showsTelemetry ? "\(store.snapshot.batteryPercent)%" : "—")
-                statusRow("Power", store.showsTelemetry ? "\(SPARCFormat.decimal(store.snapshot.powerKW)) kW" : "—")
-                statusRow("Target", store.displayedTarget)
-                statusRow("Ready by", store.displayedReadyTime, divider: false)
-            }
-            .padding(.horizontal, 16)
-            .sparcSurface(radius: 24)
-        }
-        .accessibilityIdentifier("status.charging")
     }
 }

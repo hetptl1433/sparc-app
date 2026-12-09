@@ -577,7 +577,7 @@ struct ChargingPresentation: Equatable, Sendable {
 
 enum SnapshotError: LocalizedError {
     case invalid
-    var errorDescription: String? { "The controller sent an invalid charging update. Try refreshing." }
+    var errorDescription: String? { "Your SPARC box sent an invalid charging update. Try refreshing." }
 }
 
 struct ChargingRecord: Identifiable, Codable, Equatable, Sendable {

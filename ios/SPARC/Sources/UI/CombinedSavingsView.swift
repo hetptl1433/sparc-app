@@ -8,15 +8,13 @@ struct CombinedSavingsContent: View {
     @State private var loading = true
     var body: some View {
         Group {
-            if let report = store.combinedSavings {
+            if let report = store.combinedSavings, !report.nights.isEmpty {
                 SavingsHero(report: report, comparison: comparison)
             } else if loading {
                 ProgressView().tint(SPARCTheme.spark).frame(maxWidth: .infinity, minHeight: 180)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Couldn't load savings").sparcFont(17, weight: .semibold)
-                    Button("Try again") { Task { await load() } }.foregroundStyle(SPARCTheme.spark)
-                }
+                // Nothing yet, or it couldn't load: pull down to try again.
+                NoDataYet()
             }
         }
         .task { await load() }

@@ -54,8 +54,8 @@ private struct AppleSleepCalendarContent: View {
             ToolbarItem(placement: .topBarTrailing) {
                 SPARCInfoButton("About sleep calendar") {
                     Text("A sleep event’s start is bedtime and its end is wake time. SPARC aims to finish 30 minutes before you wake.")
-                    Text("Edits sync while SPARC is open or when you return to it. Your Pi keeps the last synced windows. This uses Calendar events, separate from Health’s Sleep Schedule.")
-                    Text("Only event times and anonymous window IDs go to the Pi. Event names and calendar contents stay on your phone.")
+                    Text("Edits sync while SPARC is open or when you return to it. Your SPARC box keeps the last synced windows. This uses Calendar events, separate from Health’s Sleep Schedule.")
+                    Text("Only event times and anonymous window IDs go to your SPARC box. Event names and calendar contents stay on your phone.")
                     Text("Currently schedules the virtual car. No automatic Tesla commands.")
                 }
             }
@@ -140,9 +140,16 @@ struct ScheduleSourceControl: View {
                 .disabled(store.busy || link.working || store.connectionsIsStale)
         }
         .padding(.horizontal, 16).padding(.bottom, 8).background(.black)
+        .overlay(alignment: .bottom) {
+            LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 18).offset(y: 18)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+        // Drawn above the scrolling page below it, so the fade covers content instead of hiding under it.
+        .zIndex(1)
         .alert("Couldn't switch scheduling", isPresented: Binding(get: { switchError != nil }, set: { if !$0 { switchError = nil } })) {
             Button("OK") { switchError = nil }
-        } message: { Text(switchError ?? "Reconnect to your Pi and try again.") }
+        } message: { Text(switchError ?? "Reconnect to your SPARC box and try again.") }
         .sheet(isPresented: $showCalendar) {
             NavigationStack {
                 AppleSleepCalendarView()

@@ -180,7 +180,7 @@ struct TeslaHistory: Codable, Equatable, Sendable {
 
 enum HistoryError: LocalizedError {
     case invalid
-    var errorDescription: String? { "The controller sent an invalid history update. Your saved results were kept." }
+    var errorDescription: String? { "Your SPARC box sent an invalid history update. Your saved results were kept." }
 }
 
 struct CampaignCurrentSession: Codable, Equatable, Sendable {

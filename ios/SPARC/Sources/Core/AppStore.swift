@@ -58,6 +58,9 @@ final class AppStore: ObservableObject {
     @Published private(set) var hasLiveTelemetry = false
     @Published private(set) var isControllerTest = false
     @Published private(set) var busy = false
+    /// The work holding `busy` is a background read (the car's latest state), not something the owner tapped:
+    /// screens show no "Processing" or "Done" banner for it.
+    @Published private(set) var busyIsQuiet = false
     /// The control whose request is on its way, so only that button shows progress while the others wait.
     @Published private(set) var pendingAction: PendingAction?
     /// When this phone last read the Pi, by the phone's own clock. The Pi stamps its readings with its own
@@ -122,7 +125,7 @@ final class AppStore: ObservableObject {
     lazy var sleepCalendar = AppleSleepCalendar(defaults: defaults)
     var calendarControllerID: String? { controllerID() }
     func sendSleepWindows(_ value: SleepWindowUpdate) async throws {
-        guard !isDemo, isVirtualCarActive, !connectionsIsStale, activeConnectionMode == .virtual else { throw ControllerConnectionError.unavailable("Connect to your Pi with Virtual Car selected to sync Calendar.") }
+        guard !isDemo, isVirtualCarActive, !connectionsIsStale, activeConnectionMode == .virtual else { throw ControllerConnectionError.unavailable("Connect to your SPARC box with Virtual Car selected to sync Calendar.") }
         let owner = controllerID()
         try await client.saveSleepWindows(value)
         guard owner == controllerID() else { throw ControllerConnectionError.cancelled }
@@ -472,7 +475,7 @@ final class AppStore: ObservableObject {
                 try update.validate()
                 let confirmed = settings.virtualCarEnabled ?? update.virtualCar
                 guard confirmed == enabled, update.virtualCar == enabled else {
-                    throw ControllerConnectionError.unavailable("The controller has not confirmed the Virtual car change. Refresh and retry.")
+                    throw ControllerConnectionError.unavailable("Your SPARC box has not confirmed the Virtual car change. Refresh and retry.")
                 }
                 self.weekly = settings.weekly
                 self.today = (settings.today?.departure ?? .distantPast) > self.now() ? settings.today : nil
@@ -543,7 +546,7 @@ final class AppStore: ObservableObject {
         }
         guard userRefreshGeneration == generation, controllerID() == owner, isDemo == demo else { return }
         if updated { completedUserRefreshSequence &+= 1 }
-        else { userRefreshMessage = connectionMessage ?? "The controller state could not be refreshed. Try again when the current request finishes." }
+        else { userRefreshMessage = connectionMessage ?? "Your SPARC box's state could not be refreshed. Try again when the current request finishes." }
         traceUserRefresh("published-result", updated: updated)
     }
 
@@ -749,7 +752,7 @@ final class AppStore: ObservableObject {
             do { try await self.readCanonicalState(expectedRevision: self.revision) }
             catch { self.markDisconnected(); throw error }
             guard self.campaign != nil else {
-                throw ControllerConnectionError.unavailable("The controller has not confirmed the nightly schedule. Refresh before trying again.")
+                throw ControllerConnectionError.unavailable("Your SPARC box has not confirmed the nightly schedule. Refresh before trying again.")
             }
         }
         // Re-read the canonical revision after both successful and rejected edits.
@@ -759,7 +762,7 @@ final class AppStore: ObservableObject {
     func setVirtualCarState(batteryPercent: Double, pluggedIn: Bool) async {
         guard !isDemo, !busy, activeConnectionMode == .virtual, !developerStateIsStale, developerState?.enabled == true,
               batteryPercent.isFinite, (0...100).contains(batteryPercent) else {
-            errorMessage = "Connect to the Pi and choose a battery percentage from 0 to 100."
+            errorMessage = "Connect to your SPARC box and choose a battery percentage from 0 to 100."
             return
         }
         await perform {
@@ -775,7 +778,7 @@ final class AppStore: ObservableObject {
 
     func saveConnectionSettings(_ value: ConnectionSettingsUpdate) async {
         guard !isDemo, !busy, !connectionsIsStale else {
-            errorMessage = "Connect to the Pi before changing its connections."; return
+            errorMessage = "Connect to your SPARC box before changing its connections."; return
         }
         do { try value.validate() } catch { errorMessage = error.localizedDescription; return }
         await perform {
@@ -788,7 +791,7 @@ final class AppStore: ObservableObject {
 
     func checkSmartPlug(password: String? = nil) async {
         guard !isDemo, !busy, !connectionsIsStale else {
-            errorMessage = "Connect to the Pi before checking the smart plug."; return
+            errorMessage = "Connect to your SPARC box before checking the smart plug."; return
         }
         await perform {
             try await self.client.checkSmartPlug(password: password)
@@ -816,7 +819,7 @@ final class AppStore: ObservableObject {
 
     func setSmartPlugPower(on: Bool) async {
         guard !isDemo, !busy, !connectionsIsStale, connections?.smartPlug.verified == true else {
-            errorMessage = "Connect to the Pi and verify the Shelly plug first."; return
+            errorMessage = "Connect to your SPARC box and verify the Shelly plug first."; return
         }
         pendingAction = on ? .plugOn : .plugOff
         defer { pendingAction = nil }
@@ -829,7 +832,7 @@ final class AppStore: ObservableObject {
     /// `freshSignIn` opens Tesla's sign-in without Safari's saved Tesla login, so the owner can choose another account.
     func authorizeTesla(freshSignIn: Bool = false) async {
         guard !isDemo, !busy, !teslaAuthorizationInProgress, !connectionsIsStale, connections?.tesla.configured == true else {
-            errorMessage = "Tesla needs private configuration on the Pi before authorization."; return
+            errorMessage = "Tesla needs private configuration on your SPARC box before authorization."; return
         }
         teslaAuthorizationInProgress = true
         defer { teslaAuthorizationInProgress = false }
@@ -891,7 +894,7 @@ final class AppStore: ObservableObject {
     }
 
     func refreshTesla() async {
-        await teslaOperation {
+        await teslaOperation(quiet: true) {
             do { try await self.client.refreshTesla() }
             catch {
                 // The Pi saves the car list and approval status before a sleeping car fails its battery read; show them.
@@ -1029,12 +1032,12 @@ final class AppStore: ObservableObject {
     }
     func activateConnection(_ mode: ControllerConnectionMode) async {
         guard !isDemo, !busy, !connectionsIsStale, mode == .virtual || mode == .tesla else {
-            errorMessage = "Connect to the Pi before selecting a charging provider."; return
+            errorMessage = "Connect to your SPARC box before selecting a charging provider."; return
         }
         if mode == .tesla, connections?.tesla.commandsReady != true {
             // Tesla approved the key but the Pi's signed link didn't answer: the Tesla app can't fix that.
             errorMessage = connections?.tesla.keyPaired == true
-                ? (connections?.tesla.error ?? "Tesla approved SPARC, but the local proxy on the Pi isn't ready yet. Try again in a minute.")
+                ? (connections?.tesla.error ?? "Tesla approved SPARC, but the local proxy on your SPARC box isn't ready yet. Try again in a minute.")
                 : "Approve SPARC in the Tesla app before charging with your Tesla."
             return
         }
@@ -1043,7 +1046,7 @@ final class AppStore: ObservableObject {
             do {
                 try await self.readCanonicalState(expectedRevision: self.revision)
                 guard self.connections?.activeMode == mode else {
-                    throw ControllerConnectionError.unavailable("The Pi has not confirmed the active charging provider. Refresh before using charging controls.")
+                    throw ControllerConnectionError.unavailable("Your SPARC box has not confirmed the active charging provider. Refresh before using charging controls.")
                 }
                 self.teslaCommandMessage = nil
             } catch { if !isCancellation(error) { self.markDisconnected() }; throw error }
@@ -1228,9 +1231,9 @@ final class AppStore: ObservableObject {
         if !isReconnecting { isReconnecting = true }
         connectionMessage = note
     }
-    private func teslaOperation(_ operation: () async throws -> Void) async {
-        guard !isDemo, !busy, !connectionsIsStale else { errorMessage = "Connect to the Pi before changing Tesla access."; return }
-        await perform {
+    private func teslaOperation(quiet: Bool = false, _ operation: () async throws -> Void) async {
+        guard !isDemo, !busy, !connectionsIsStale else { errorMessage = "Connect to your SPARC box before changing Tesla access."; return }
+        await perform(quiet: quiet) {
             try await operation()
             do { try await self.readCanonicalState(expectedRevision: self.revision) }
             catch { if !isCancellation(error) { self.markDisconnected() }; throw error }
@@ -1585,8 +1588,9 @@ final class AppStore: ObservableObject {
     }
     /// Runs one change on the Pi; false when another was already running, so nothing was sent.
     @discardableResult
-    private func perform(_ operation: () async throws -> Void) async -> Bool {
+    private func perform(quiet: Bool = false, _ operation: () async throws -> Void) async -> Bool {
         guard !busy else { return false }
+        busyIsQuiet = quiet
         busy = true; revision += 1; errorMessage = nil
         #if DEBUG
         let started = SPARCTiming.now
@@ -1717,7 +1721,7 @@ private enum DemoError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unplugged: return "Connect the charging cable or turn on Virtual car before starting a charge."
-        case .offline: return "Your controller is unavailable. Check its connection and try again."
+        case .offline: return "Your SPARC box is unavailable. Check its connection and try again."
         }
     }
 }

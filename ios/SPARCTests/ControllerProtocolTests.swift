@@ -862,6 +862,36 @@ final class ControllerProtocolTests: XCTestCase {
                          setupKey: String(repeating: "a1", count: 32))
     }
 
+    func testWiFiJoinTellsALostAnswerFromARefusal() {
+        // The box said why it didn't join, or nothing was sent: no need to wait and look.
+        XCTAssertFalse(ProvisioningManager.wifiJoinMayHaveWorked(ControllerConnectionError.unavailable("Your SPARC box could not join that network.")))
+        XCTAssertFalse(ProvisioningManager.wifiJoinMayHaveWorked(ControllerConnectionError.notPaired))
+        // The link dropped or the answer came late: the box may be on the new network.
+        XCTAssertTrue(ProvisioningManager.wifiJoinMayHaveWorked(ControllerConnectionError.timeout))
+        XCTAssertTrue(ProvisioningManager.wifiJoinMayHaveWorked(ControllerConnectionError.disconnected))
+        XCTAssertTrue(ProvisioningManager.wifiJoinMayHaveWorked(ControllerConnectionError.invalidMessage))
+
+        let closed = ProvisioningManager.wifiJoinFailure(ControllerConnectionError.timeout, setupClosed: true)
+        XCTAssertTrue(closed.contains("Restart it"))
+        let wrongPassword = ProvisioningManager.wifiJoinFailure(
+            ControllerConnectionError.unavailable("Your SPARC box could not join that network. Check its signal."), setupClosed: false)
+        XCTAssertTrue(wrongPassword.contains("password"))
+        XCTAssertTrue(wrongPassword.contains("2.4 GHz"))
+        XCTAssertEqual(ProvisioningManager.wifiJoinFailure(ControllerConnectionError.unavailable("Choose a network."), setupClosed: false),
+                       "Choose a network.")
+        XCTAssertTrue(ProvisioningManager.wifiJoinFailure(ControllerConnectionError.timeout, setupClosed: false).contains("didn't confirm"))
+    }
+
+    func testBoxMessagesUseOneNameForTheBox() {
+        XCTAssertEqual(ControllerWording.boxMessage("Your Pi is already on Wi-Fi. To switch networks, restart the Pi and set Wi-Fi within 10 minutes."),
+                       "Your SPARC box is already on Wi-Fi. To switch networks, restart your SPARC box and set Wi-Fi within 10 minutes.")
+        XCTAssertEqual(ControllerWording.boxMessage("The Pi could not join that network."), "Your SPARC box could not join that network.")
+        XCTAssertEqual(ControllerWording.boxMessage("Check the Pi's power."), "Check your SPARC box's power.")
+        XCTAssertEqual(ControllerWording.boxMessage("Tesla needs a Raspberry Pin."), "Tesla needs a Raspberry Pin.")
+        XCTAssertNil(ControllerWording.boxMessage("  "))
+        XCTAssertNil(ControllerWording.boxMessage(nil))
+    }
+
     func testControllerStatusReadsWiFiAndToleratesMissingOptionalFields() throws {
         let offline = try XCTUnwrap(ControllerStatus([
             "uptimeSeconds": .number(3_725), "temperatureC": .number(48.3), "bluetooth": .bool(true),
@@ -870,6 +900,23 @@ final class ControllerProtocolTests: XCTestCase {
         XCTAssertEqual(offline.uptimeSeconds, 3_725)
         XCTAssertEqual(offline.temperatureC, 48.3)
         XCTAssertEqual(offline.wifi, ControllerStatus.WiFi(connected: false, ssid: nil, canSetUp: true))
+
+        // Older boxes call a box with no Wi-Fi in reach connected, with no network name: the app still asks for
+        // a network. A box on a named network whose clock is off can't reach the internet either.
+        XCTAssertTrue(ControllerStatus.WiFi(connected: true, ssid: nil, canSetUp: false).needsNetwork(clockOffset: nil))
+        let onHome = ControllerStatus.WiFi(connected: true, ssid: "Home", canSetUp: false)
+        XCTAssertFalse(onHome.needsNetwork(clockOffset: nil))
+        XCTAssertTrue(onHome.needsNetwork(clockOffset: -2 * 3_600))
+        XCTAssertTrue(ControllerStatus.WiFi(connected: false, ssid: nil, canSetUp: true).needsNetwork(clockOffset: nil))
+        XCTAssertTrue(onHome.isOn("Home"))
+        XCTAssertFalse(onHome.isOn("Lab"))
+        XCTAssertFalse(ControllerStatus.WiFi(connected: false, ssid: "Home", canSetUp: true).isOn("Home"))
+        // Setup stays open ten minutes after the box starts while it believes it is online; while it is offline
+        // it stays open with no deadline, and closed setup has none.
+        XCTAssertEqual(ControllerStatus.WiFi(connected: true, ssid: "Home", canSetUp: true).setupClosesIn(uptimeSeconds: 240), 360)
+        XCTAssertEqual(ControllerStatus.WiFi(connected: true, ssid: "Home", canSetUp: true).setupClosesIn(uptimeSeconds: 900), 0)
+        XCTAssertNil(ControllerStatus.WiFi(connected: false, ssid: nil, canSetUp: true).setupClosesIn(uptimeSeconds: 240))
+        XCTAssertNil(onHome.setupClosesIn(uptimeSeconds: 240))
 
         let lanOnly = try XCTUnwrap(ControllerStatus(["uptimeSeconds": .number(5), "bluetooth": .bool(false), "wifi": .null]))
         XCTAssertNil(lanOnly.temperatureC)

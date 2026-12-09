@@ -108,18 +108,18 @@ enum TeslaAccountBody {
 extension ControllerClient {
     func commandReply(_ command: String) async throws -> ChargeSnapshot? { try await self.command(command); return nil }
     func usesSlowLink() async -> Bool { false }
-    func saveSleepWindows(_ value: SleepWindowUpdate) async throws { throw ControllerConnectionError.unavailable("Update the Pi for Apple Calendar schedules.") }
+    func saveSleepWindows(_ value: SleepWindowUpdate) async throws { throw ControllerConnectionError.unavailable("Update your SPARC box for Apple Calendar schedules.") }
     func fetchCombinedSavings(kind: String) async throws -> CombinedSavingsReport {
-        throw ControllerConnectionError.unavailable("Update the Pi for combined savings.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box for combined savings.")
     }
     func fetchRates(day: String) async throws -> ControllerRatePage {
-        throw ControllerConnectionError.unavailable("Update the Pi's SPARC software to see hourly rate history.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box's software to see hourly rate history.")
     }
     func activateConnection(_ mode: ControllerConnectionMode) async throws {
-        throw ControllerConnectionError.unavailable("Update the controller to select the active charging provider.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box to select the active charging provider.")
     }
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
-        throw ControllerConnectionError.unavailable("Update the controller to send Tesla charging commands.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box to send Tesla charging commands.")
     }
     func teslaAction(_ action: TeslaAction) async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box's software to wake your Tesla or save its home.")
@@ -148,25 +148,25 @@ extension ControllerClient {
     func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot? {
         throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
     }
-    func setSmartPlugPower(on: Bool) async throws { throw ControllerConnectionError.unavailable("Update the controller to control a smart plug.") }
+    func setSmartPlugPower(on: Bool) async throws { throw ControllerConnectionError.unavailable("Update your SPARC box to control a smart plug.") }
     func saveConnectionSettings(_ value: ConnectionSettingsUpdate) async throws {
-        throw ControllerConnectionError.unavailable("Update the controller to configure its connections.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box to configure its connections.")
     }
     func checkSmartPlug(password: String?) async throws {
-        throw ControllerConnectionError.unavailable("Update the controller to check a smart plug.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box to check a smart plug.")
     }
     func findSmartPlugs() async throws -> [FoundSmartPlug] {
-        throw ControllerConnectionError.unavailable("Update your SPARC box's software to find plugs. You can still type the plug's IP address.")
+        throw ControllerConnectionError.unavailable("This SPARC box can't search for plugs. Add yours by IP address in Settings.")
     }
     func authorizeTesla() async throws -> TeslaAuthorization {
-        throw ControllerConnectionError.unavailable("Tesla authorization requires private configuration on the Pi.")
+        throw ControllerConnectionError.unavailable("Tesla authorization requires private configuration on your SPARC box.")
     }
-    func completeTeslaAuthorization(code: String, state: String) async throws { throw ControllerConnectionError.unavailable("Update the controller to finish Tesla authorization.") }
+    func completeTeslaAuthorization(code: String, state: String) async throws { throw ControllerConnectionError.unavailable("Update your SPARC box to finish Tesla authorization.") }
     func refreshTesla() async throws { throw ControllerConnectionError.unavailable("Tesla access is not available on this controller.") }
     func selectTeslaVehicle(_ vehicleId: String) async throws { throw ControllerConnectionError.unavailable("Tesla access is not available on this controller.") }
     func disconnectTesla(accountId: String?) async throws { throw ControllerConnectionError.unavailable("Tesla access is not available on this controller.") }
     func setVirtualCarState(batteryPercent: Double, pluggedIn: Bool) async throws {
-        throw ControllerConnectionError.unavailable("Update the controller to edit its simulated car state.")
+        throw ControllerConnectionError.unavailable("Update your SPARC box to edit its simulated car state.")
     }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
         throw ControllerConnectionError.unavailable("This controller has not provided charging history yet.")
@@ -174,7 +174,7 @@ extension ControllerClient {
     func fetchTeslaHistory(vehicleId: String, cursor: Int?) async throws -> ControllerHistoryPage {
         throw ControllerConnectionError.unavailable(Self.teslaHistoryUpdateMessage)
     }
-    static var teslaHistoryUpdateMessage: String { "Update the Pi's SPARC software to record your Tesla's charges." }
+    static var teslaHistoryUpdateMessage: String { "Update your SPARC box's software to record your Tesla's charges." }
     /// The `get_history` body for one car. Omitting `car` keeps older controllers on the virtual car.
     static func historyBody(limit: Int, cursor: Int?, teslaVehicleId: String? = nil) -> [String: WireValue] {
         var body: [String: WireValue] = ["limit": .number(Double(limit))]
@@ -405,7 +405,7 @@ actor LocalControllerClient: ControllerClient {
         request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try codec.sealRequest(operation: operation, body: body, id: id, timestamp: info.serverTime)
         let response = try codec.openResponse(try await fetch(request), expectedID: id)
-        guard response.ok else { throw ControllerConnectionError.unavailable(response.error?.message ?? "The controller could not complete this request.") }
+        guard response.ok else { throw ControllerConnectionError.unavailable(ControllerWording.boxMessage(response.error?.message) ?? "Your SPARC box could not complete this request.") }
         return response.body ?? [:]
     }
 }

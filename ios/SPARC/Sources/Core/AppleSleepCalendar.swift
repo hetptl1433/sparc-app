@@ -88,7 +88,7 @@ struct SleepWindowUpdate: Codable, Equatable, Sendable {
         events = Array(found.filter { seen.insert($0.calendarItemIdentifier).inserted }.prefix(100))
     }
     func choose(_ event: EKEvent, store: AppStore) async {
-        guard let controllerID = store.calendarControllerID, !store.isDemo else { message = "Connect to your Pi first."; return }
+        guard let controllerID = store.calendarControllerID, !store.isDemo else { message = "Connect to your SPARC box first."; return }
         selection = Selection(calendarID: event.calendar.calendarIdentifier, itemID: event.calendarItemIdentifier, externalID: event.calendarItemExternalIdentifier, controllerID: controllerID)
         defaults.set(try? JSONEncoder().encode(selection), forKey: key)
         lastSent = nil; dirty = true
@@ -98,7 +98,7 @@ struct SleepWindowUpdate: Codable, Equatable, Sendable {
     func disconnect(store: AppStore) async -> Bool {
         guard !working else { return false }
         if let selection, selection.controllerID != store.calendarControllerID {
-            message = "Reconnect to the Pi linked here before disconnecting Calendar."; return false
+            message = "Reconnect to the SPARC box linked here before disconnecting Calendar."; return false
         }
         working = true
         defer { working = false }
@@ -111,12 +111,12 @@ struct SleepWindowUpdate: Codable, Equatable, Sendable {
         do {
             try await store.refreshScheduleState()
             guard store.sleepCalendarStatus?.enabled == false else {
-                message = "The Pi has not confirmed manual scheduling. Reconnect and try again."; return false
+                message = "Your SPARC box has not confirmed manual scheduling. Reconnect and try again."; return false
             }
             message = "Manual scheduling is ready. Edit and save your schedule."
             return true
         } catch {
-            message = "Calendar is off on the Pi. Reconnect to load your manual schedule."
+            message = "Calendar is off on your SPARC box. Reconnect to load your manual schedule."
             return false
         }
     }
@@ -154,7 +154,7 @@ struct SleepWindowUpdate: Codable, Equatable, Sendable {
                 lastSent = update; lastSynced = Date()
             }
             nextWindow = windows.first
-            message = windows.isEmpty ? "No upcoming sleep event is available. The Pi is holding this Calendar schedule without a charging window." : "Synced \(windows.count) upcoming sleep event\(windows.count == 1 ? "" : "s") to your Pi."
+            message = windows.isEmpty ? "No upcoming sleep event is available. Your SPARC box is holding this Calendar schedule without a charging window." : "Synced \(windows.count) upcoming sleep event\(windows.count == 1 ? "" : "s") to your SPARC box."
         } catch { dirty = true; message = error.localizedDescription }
     }
 }

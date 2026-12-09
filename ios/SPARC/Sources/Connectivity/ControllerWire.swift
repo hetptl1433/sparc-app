@@ -8,12 +8,12 @@ enum ControllerConnectionError: LocalizedError {
     case unavailable(String)
     var errorDescription: String? {
         switch self {
-        case .invalidKey: return "Enter your controller’s pairing code or its 64-character setup key."
-        case .invalidMessage: return "The controller response could not be authenticated. Check the setup key and try again."
-        case .invalidAddress: return "Enter the controller’s .local name or a private home-network IP address."
+        case .invalidKey: return "Enter your SPARC box’s pairing code or its 64-character setup key."
+        case .invalidMessage: return "Your SPARC box’s response could not be authenticated. Check the setup key and try again."
+        case .invalidAddress: return "Enter your SPARC box’s .local name or a private home-network IP address."
         case .notPaired: return "Pair your home controller in Settings first."
-        case .timeout: return "The controller did not respond. Keep it nearby and try again."
-        case .disconnected: return "Bluetooth disconnected. Bring your controller nearby and reconnect."
+        case .timeout: return "Your SPARC box did not respond. Keep it nearby and try again."
+        case .disconnected: return "Bluetooth disconnected. Bring your SPARC box nearby and reconnect."
         case .cancelled: return "Connection cancelled."
         case .notOnThisNetwork: return "Your SPARC box isn't on this Wi-Fi. Bring your phone near it to connect over Bluetooth."
         case .unavailable(let message): return message
@@ -217,5 +217,23 @@ struct ControllerFrameBuffer {
         guard !payload.isEmpty, payload.count <= maximumLength else { throw ControllerConnectionError.invalidMessage }
         let count = UInt32(payload.count)
         return Data([UInt8((count >> 24) & 255), UInt8((count >> 16) & 255), UInt8((count >> 8) & 255), UInt8(count & 255)]) + payload
+    }
+}
+
+/// The app calls the hardware "your SPARC box". Older boxes word their own messages with "Pi"; the app rewords
+/// them before showing them, so an owner never meets two names for one thing.
+enum ControllerWording {
+    static func boxMessage(_ message: String?) -> String? {
+        guard var text = message?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        let rules: [(String, String)] = [
+            (#"\b[Yy]our Pi's\b"#, "your SPARC box's"), (#"\b[Tt]he Pi's\b"#, "your SPARC box's"),
+            (#"\b(?:[Yy]our|[Tt]he) Pi\b"#, "your SPARC box"), (#"\b(?:[Yy]our|[Tt]he) controller\b"#, "your SPARC box"),
+        ]
+        for (pattern, replacement) in rules {
+            text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        // A sentence that now starts with "your" starts with a capital again.
+        text = text.replacingOccurrences(of: #"(^|[.!?]\s+)your SPARC box"#, with: "$1Your SPARC box", options: .regularExpression)
+        return text
     }
 }

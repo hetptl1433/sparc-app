@@ -46,12 +46,12 @@ enum OnboardingState {
 }
 
 /// First launch: one step per screen, one obvious button, and everything technical done by itself.
-/// Welcome → your name → plug in → find and pair the SPARC box (its code, 0000, is tried by itself) → its Wi-Fi (only
-/// if it has none) → the car → home (a Tesla only) → your routine → a smart plug (optional) → done. Whatever the Tesla
-/// already knows (its name, battery, charge limit and departure time) is filled in rather than asked.
-/// Setting up another box from the app runs the same steps from "plug in", with a close button.
+/// The box comes first: welcome → plug in → find and pair the SPARC box (its code, 0000, is tried by itself) → its
+/// Wi-Fi → your name → the car → home (a Tesla only) → your routine → a smart plug (optional) → done. A box already set
+/// up from another iPhone stops after your name. Whatever the Tesla already knows is filled in rather than asked.
+/// Setting up another box from the app runs the same steps from "plug in", without your name, with a close button.
 struct OnboardingView: View {
-    enum Step: Int, CaseIterable { case welcome, name, plugIn, find, wifi, car, home, routine, plug, done }
+    enum Step: Int, CaseIterable { case welcome, plugIn, find, wifi, name, car, home, routine, plug, done }
 
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
@@ -78,9 +78,6 @@ struct OnboardingView: View {
     @State private var code = ""
     @State private var searching = false
     @State private var wifiChecked = false
-    @State private var network: ControllerWiFiNetwork?
-    @State private var typedNetwork = ""
-    @State private var wifiPassword = ""
     @State private var carLoaded = false
     @State private var choseTesla = false
     @State private var showAdvanced = false
@@ -110,20 +107,31 @@ struct OnboardingView: View {
     @State private var plugSummary: String?
     @FocusState private var focusedField: Field?
 
-    private enum Field { case code, network, password, name, plugPassword }
+    private enum Field { case code, name, plugPassword }
+    private static let contentEnd = "onboarding.contentEnd"
 
     var body: some View {
         VStack(spacing: 0) {
             progress.padding(.top, 12)
-            ScrollView {
-                VStack(spacing: 0) { content }
+            ScrollViewReader { scroller in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        content
+                        Color.clear.frame(height: 1).id(Self.contentEnd)
+                    }
                     .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 24)
                     .frame(maxWidth: 560).frame(maxWidth: .infinity)
+                }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                // Typing keeps the field above the keyboard; with the keyboard down, the screen sits at the top.
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    guard focusedField != nil else { return }
+                    withAnimation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion)) {
+                        scroller.scrollTo(Self.contentEnd, anchor: .bottom)
+                    }
+                }
             }
-            .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.interactively)
-            // With the keyboard up, the name screen keeps its field in view rather than its picture.
-            .defaultScrollAnchor(step == .name ? .bottom : .top)
             VStack(spacing: 10) { actions }
                 .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 16)
                 .frame(maxWidth: 560).frame(maxWidth: .infinity)
@@ -172,11 +180,11 @@ struct OnboardingView: View {
 
     // MARK: Progress
 
-    /// Six parts: you, the box (plug in, pair, Wi-Fi), the car, home, the routine, a smart plug.
+    /// Six parts: the box (plug in, pair, Wi-Fi), you, the car, home, the routine, a smart plug.
     private static func part(_ step: Step) -> Int {
         switch step {
-        case .welcome, .name: 0
-        case .plugIn, .find, .wifi: 1
+        case .welcome, .plugIn, .find, .wifi: 0
+        case .name: 1
         case .car: 2
         case .home: 3
         case .routine: 4
@@ -186,7 +194,11 @@ struct OnboardingView: View {
 
     /// The catch-up has your name, then home when there is a Tesla. A new box skips you.
     private var parts: Int { catchUp ? (asksHome ? 2 : 1) : newBox ? 5 : 6 }
-    private var currentPart: Int { catchUp ? (step == .name ? 0 : 1) : Self.part(step) - (newBox ? 1 : 0) }
+    private var currentPart: Int {
+        if catchUp { return step == .name ? 0 : 1 }
+        let part = Self.part(step)
+        return newBox && part > 0 ? part - 1 : part
+    }
 
     private var progress: some View {
         HStack(spacing: 6) {
@@ -222,11 +234,11 @@ struct OnboardingView: View {
         VStack(spacing: 0) {
             icon("bolt.car.fill", size: 54)
             title("Welcome to SPARC").padding(.top, 28)
-            subtitle("Pair your SPARC box to manage home charging.")
+            subtitle("Smart charging at home.")
             VStack(alignment: .leading, spacing: 18) {
-                bullet("dollarsign.circle", "Explore a charging plan based on ComEd hourly rates")
-                bullet("alarm", "Tell SPARC your routine; it learns your habits as you charge")
-                bullet("bolt.car", "Connect a compatible Tesla for manual controls")
+                bullet("dollarsign.circle", "Charges when power is cheapest")
+                bullet("alarm", "Learns your routine")
+                bullet("bolt.car", "Works with your Tesla")
             }
             .padding(.top, 36)
         }
@@ -257,7 +269,11 @@ struct OnboardingView: View {
                 .accessibilityIdentifier("onboarding.nameField")
                 .padding(.top, 32)
         }
-        .onAppear { focusedField = .name }
+        // After the Wi-Fi sheet has closed: a field focused while a sheet is leaving gets no keyboard.
+        .task {
+            try? await Task.sleep(for: .milliseconds(650))
+            if step == .name, focusedField == nil { focusedField = .name }
+        }
     }
 
     private var plugIn: some View {
@@ -269,7 +285,7 @@ struct OnboardingView: View {
                 .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).stroke(SPARCTheme.spark.opacity(0.25)))
                 .accessibilityHidden(true)
             title(newBox ? "Plug in your new SPARC box" : "Plug in your SPARC box").padding(.top, 28)
-            subtitle("Plug it into power near where you park, and keep your iPhone close by. It takes about a minute to start up.")
+            subtitle("Plug it in near where you park. It takes a minute to start.")
         }
     }
 
@@ -339,62 +355,48 @@ struct OnboardingView: View {
         }
     }
 
+    /// Every setup asks for Wi-Fi, even when the box already has a network (a box set up in one place and
+    /// moved to another must be able to switch). The picker is the same one Wi-Fi & Status uses.
     @ViewBuilder private var wifi: some View {
         VStack(spacing: 0) {
             if !wifiChecked {
                 OnboardingPulse(symbol: "wifi", animate: !reduceMotion)
-                title("Checking its internet…").padding(.top, 24)
-                subtitle("SPARC uses the internet to see today's electricity prices.")
+                title("Checking Wi-Fi…").padding(.top, 24)
             } else {
                 icon("wifi", size: 44)
-                title("Connect it to Wi-Fi").padding(.top, 24)
-                subtitle("Choose your home Wi-Fi so SPARC can see electricity prices. Your password goes straight to the box, encrypted.")
-                if let notice = manager.wifiNotice {
-                    Text(notice).sparcFont(13).foregroundStyle(SPARCTheme.muted)
-                        .multilineTextAlignment(.center).padding(.top, 12)
-                }
-                if network == nil {
-                    VStack(spacing: 0) {
-                        ForEach(manager.wifiNetworks) { item in
-                            Button { network = item; focusedField = .password } label: {
-                                HStack {
-                                    Image(systemName: "wifi").foregroundStyle(SPARCTheme.spark)
-                                    Text(item.ssid).sparcFont(16, weight: .semibold)
-                                    Spacer()
-                                    Image(systemName: "lock.fill").font(.system(size: 12)).foregroundStyle(SPARCTheme.tertiary)
-                                }
-                                .padding(.vertical, 14).padding(.horizontal, 16).contentShape(Rectangle())
-                            }
-                            .buttonStyle(SPARCPressStyle())
-                            Rectangle().fill(Color(white: 0.11)).frame(height: 1)
-                        }
-                        TextField("Other network name", text: $typedNetwork)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .focused($focusedField, equals: .network)
-                            .padding(.vertical, 14).padding(.horizontal, 16)
+                title("Wi-Fi").padding(.top, 24)
+                subtitle("Pick the network your SPARC box should use.")
+                if overHomeNetwork {
+                    // Reached over the home network, so it is on Wi-Fi; networks change over Bluetooth only.
+                    HStack(spacing: 12) {
+                        Image(systemName: "checkmark").font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(SPARCTheme.spark).frame(width: 18)
+                            .accessibilityHidden(true)
+                        Text("Your home network").sparcFont(15.5, weight: .semibold)
+                        Spacer(minLength: 8)
                     }
-                    .sparcSurface(radius: 20)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .sparcSurface(radius: 22)
                     .padding(.top, 20)
-                }
-                if network != nil || !typedNetwork.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let network {
-                            HStack {
-                                Text(network.ssid).sparcFont(16, weight: .semibold)
-                                Spacer()
-                                Button("Change") { self.network = nil; wifiPassword = "" }.foregroundStyle(SPARCTheme.spark)
-                            }
-                        }
-                        SecureField("Wi-Fi password", text: $wifiPassword)
-                            .textContentType(.password)
-                            .focused($focusedField, equals: .password)
-                            .padding(14)
-                            .background(Color(white: 0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .padding(16).sparcSurface(radius: 20).padding(.top, 12)
+                    .accessibilityElement(children: .combine)
+                } else {
+                    BoxWiFiPicker { _ in joinedWiFi() }
+                        .padding(.top, 20)
                 }
             }
         }
+    }
+
+    private var overHomeNetwork: Bool {
+        manager.savedController != nil && manager.savedController?.bluetoothPeripheralID == nil
+    }
+
+    /// The box is on a network that reaches the internet.
+    private var boxOnline: Bool {
+        if overHomeNetwork { return true }
+        guard let wifi = manager.controllerStatus?.wifi else { return false }
+        return !wifi.needsNetwork(clockOffset: store.controllerClockOffset)
     }
 
     @ViewBuilder private var car: some View {
@@ -586,7 +588,7 @@ struct OnboardingView: View {
         return VStack(spacing: 0) {
             icon("clock", size: 44)
             title("Your charging routine").padding(.top, 24)
-            subtitle("When do you plug in and when do you leave? SPARC charges in the cheapest hours in between and has your car ready on time.")
+            subtitle("SPARC charges in the cheapest hours and has your car ready when you leave.")
             if routineFromTesla, !facts.isEmpty {
                 Label("Filled in from your Tesla", systemImage: "sparkles")
                     .sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.spark)
@@ -601,10 +603,6 @@ struct OnboardingView: View {
             RoutineSetupForm(plugInMinutes: $plugInMinutes, departureMinutes: $departureMinutes,
                              days: $routineDays, weekend: $routineWeekend, targetPercent: $routineTarget)
                 .padding(.top, 24)
-            Text("SPARC only manages charging between these times. Outside them your car charges as it normally would.")
-                .sparcFont(13).foregroundStyle(SPARCTheme.tertiary)
-                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
             if let message = store.errorMessage {
                 Text(message).sparcFont(13).foregroundStyle(SPARCTheme.warning)
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
@@ -637,8 +635,8 @@ struct OnboardingView: View {
             icon("powerplug.fill", size: 42)
             title("Add a smart plug?").padding(.top, 24)
             subtitle(store.activeConnectionMode == .tesla
-                     ? "Optional. SPARC already controls your Tesla, so you can skip this. A Shelly Plug US Gen4 lets SPARC switch a charger on and off."
-                     : "Optional. With a Shelly Plug US Gen4, SPARC can switch your charger on and off. Add the plug to the same Wi-Fi as your SPARC box in the Shelly app, then find it here.")
+                     ? "Optional. SPARC already controls your Tesla."
+                     : "Optional. A Shelly Plug US Gen4 on the same Wi-Fi lets SPARC switch your charger.")
             if let plugSummary {
                 HStack(spacing: 12) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(SPARCTheme.spark).accessibilityHidden(true)
@@ -651,7 +649,7 @@ struct OnboardingView: View {
             } else if let waiting = plugNeedingPassword {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(waiting.title).sparcFont(16, weight: .semibold)
-                    Text("This plug has a password. It goes straight to your SPARC box, encrypted.")
+                    Text("Plug password. Sent only to your SPARC box.")
                         .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
                     SecureField("Plug password", text: $plugPassword)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
@@ -663,7 +661,7 @@ struct OnboardingView: View {
                 .padding(16).sparcSurface(radius: 20).padding(.top, 24)
             } else if let foundPlugs {
                 if foundPlugs.isEmpty {
-                    Text("No plugs found on your SPARC box's Wi-Fi. Check the plug is on and on that Wi-Fi, then look again. You can also add it later in Settings.")
+                    Text("No plugs found. Check it's on the same Wi-Fi, then look again.")
                         .sparcFont(13).foregroundStyle(SPARCTheme.warning)
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 20)
@@ -703,16 +701,13 @@ struct OnboardingView: View {
         VStack(spacing: 0) {
             successMark
             title(OwnerName.first(ownerName).map { "You're all set, \($0)" } ?? "You're all set").padding(.top, 24)
-            subtitle(store.activeConnectionMode == .tesla
-                     ? "Start or stop charging and set a charge limit from Home."
-                     : "Open Home to see your virtual car and charging plan.")
             VStack(alignment: .leading, spacing: 16) {
-                bullet("checkmark.circle.fill", (manager.savedController?.displayName).map { "\($0) connected" } ?? "SPARC box connected")
+                bullet("checkmark.circle.fill", "SPARC box connected")
                 bullet(carSummary.symbol, carSummary.text)
                 if let homeSummary { bullet("house.fill", homeSummary) }
                 if routineSaved {
-                    bullet("checkmark.circle.fill", "You plug in around \(clock(plugInMinutes)) and leave at \(clock(departureMinutes))"
-                           + (routineWeekend != nil && store.weekly.weekend != nil ? ", other times on weekends" : ""))
+                    bullet("checkmark.circle.fill", "Plug in \(clock(plugInMinutes)) · Leave \(clock(departureMinutes))"
+                           + (routineWeekend != nil && store.weekly.weekend != nil ? " on weekdays" : ""))
                 }
                 if let plugSummary { bullet("powerplug.fill", plugSummary) }
             }
@@ -722,8 +717,8 @@ struct OnboardingView: View {
 
     private var carSummary: (symbol: String, text: String) {
         if store.activeConnectionMode == .tesla { return ("checkmark.circle.fill", "\(store.chargingCarName) connected") }
-        if store.isWaitingForTeslaApproval { return ("clock", "Your Tesla takes over as soon as you approve SPARC in the Tesla app") }
-        return ("checkmark.circle.fill", "Using the demo car. Connect your own car any time in Settings")
+        if store.isWaitingForTeslaApproval { return ("clock", "Approve SPARC in the Tesla app") }
+        return ("checkmark.circle.fill", "Using the demo car")
     }
 
     // MARK: Buttons
@@ -731,7 +726,7 @@ struct OnboardingView: View {
     @ViewBuilder private var actions: some View {
         switch step {
         case .welcome:
-            primary("Get started") { go(.name) }.accessibilityIdentifier("onboarding.start")
+            primary("Get started") { connectBox() }.accessibilityIdentifier("onboarding.start")
             Link("Privacy Policy", destination: SPARCPrivacyPolicy.url)
                 .foregroundStyle(SPARCTheme.spark)
                 .frame(minHeight: 44)
@@ -739,7 +734,7 @@ struct OnboardingView: View {
             primary("Continue") { saveName() }
                 .disabled(OwnerName.clean(typedName) == nil)
                 .accessibilityIdentifier("onboarding.saveName")
-            quiet("Skip") { focusedField = nil; start() }
+            quiet("Skip") { focusedField = nil; afterYou() }
         case .plugIn:
             primary("It's plugged in") { go(.find) }.accessibilityIdentifier("onboarding.pluggedIn")
         case .find:
@@ -756,15 +751,11 @@ struct OnboardingView: View {
             }
         case .wifi:
             if wifiChecked {
-                let name = network?.ssid ?? typedNetwork.trimmingCharacters(in: .whitespaces)
-                primary(manager.statusWorking ? "Joining…" : "Join Wi-Fi", busy: manager.statusWorking) {
-                    Task {
-                        focusedField = nil
-                        if await manager.configureWiFi(ssid: name, password: wifiPassword) { go(.car) }
-                    }
+                if boxOnline {
+                    primary("Continue") { afterWiFi() }.accessibilityIdentifier("onboarding.wifiContinue")
+                } else {
+                    quiet("Skip for now") { afterWiFi() }.accessibilityIdentifier("onboarding.skipWiFi")
                 }
-                .disabled(name.isEmpty || wifiPassword.count < 8 || manager.statusWorking)
-                quiet("Skip for now") { go(.car) }
             }
         case .car:
             if carLoaded {
@@ -876,12 +867,42 @@ struct OnboardingView: View {
         if manager.savedController != nil, step.rawValue < Step.wifi.rawValue { go(.wifi) }
     }
 
-    private func start() {
+    /// Setup starts with the box: plug in and pair, or straight to its Wi-Fi when this iPhone already has it.
+    private func connectBox() {
+        go(boxPaired ? .wifi : .plugIn)
+    }
+
+    /// Joined: the network shows with its checkmark for a moment, then setup moves on by itself.
+    private func joinedWiFi() {
+        Task {
+            await manager.refreshStatus()
+            try? await Task.sleep(for: .seconds(1.2))
+            if step == .wifi { afterWiFi() }
+        }
+    }
+
+    /// Then your name (once per iPhone; a second box skips it).
+    private func afterWiFi() {
+        if newBox { afterYou() } else { go(.name) }
+    }
+
+    /// Then the car, unless another iPhone already set this box up.
+    private func afterYou() {
         if catchUp {
             go(asksHome ? .home : .done)
             return
         }
-        go(boxPaired ? .wifi : .plugIn)
+        go(boxAlreadySetUp ? .done : .car)
+    }
+
+    /// Set up from another iPhone already: charging a Tesla, with its home and a charging plan (the weekly routine or a
+    /// nightly plan) saved. This iPhone then only connects, joins Wi-Fi and asks your name. The demo car never counts,
+    /// and a new or reset box has no Tesla signed in, so a new owner always sees every step.
+    private var boxAlreadySetUp: Bool {
+        guard let connections = store.connections, !store.connectionsIsStale,
+              store.weekly.enabled || store.campaign?.enabled == true else { return false }
+        let tesla = connections.tesla
+        return connections.activeMode == .tesla && tesla.authorized && tesla.vehicleId != nil && tesla.homeSet == true
     }
 
     /// The catch-up asks for home only when a Tesla is chosen and has none yet.
@@ -918,7 +939,7 @@ struct OnboardingView: View {
         guard let name = OwnerName.clean(typedName) else { return }
         ownerName = name
         focusedField = nil
-        start()
+        afterYou()
     }
 
     private func saveHome() async {
@@ -967,15 +988,12 @@ struct OnboardingView: View {
         }
     }
 
-    /// Wi-Fi is asked for only when the box is offline and able to join a network now.
+    /// Reads the box's network first, so the step opens on what it is connected to.
     private func checkWiFi() async {
         wifiChecked = false
         await manager.refreshStatus()
         guard step == .wifi else { return }
-        let wifi = manager.controllerStatus?.wifi
-        guard let wifi, !wifi.connected, wifi.canSetUp else { go(.car); return }
         wifiChecked = true
-        await manager.scanWiFi()
     }
 
     private func loadCar() async {

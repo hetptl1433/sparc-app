@@ -296,7 +296,7 @@ final class SPARCFlowTests: XCTestCase {
         let connection = app.buttons["home.connection"]
         reveal(connection)
         connection.tap()
-        let sync = app.buttons["connection.syncNow"]
+        let sync = app.descendants(matching: .any)["connection.links"].firstMatch
         XCTAssertTrue(sync.waitForExistence(timeout: 5), "The connection pill must open the connection details")
         screenshot("home-connection")
         app.buttons["sheet.done"].tap()
@@ -392,7 +392,7 @@ final class SPARCFlowTests: XCTestCase {
         let save = app.buttons["schedule.save"]
         reveal(save)
         save.tap()
-        waitForLabel(save, "Saved to your home controller")
+        waitForLabel(save, "Saved to your SPARC box")
         screenshot("plan-weekly-saved")
         tapTab("charge")
         openPlan()
@@ -530,7 +530,7 @@ final class SPARCFlowTests: XCTestCase {
         plugged.tap()
         XCTAssertTrue(app.buttons["onboarding.search"].waitForExistence(timeout: 20))
         app.buttons["Other ways to connect"].tap()
-        waitForPage("Meet your home controller.")
+        waitForPage("Meet your SPARC box.")
         let host = app.textFields["setup.host"]
         reveal(host)
         XCTAssertTrue(host.exists)
@@ -600,12 +600,8 @@ final class SPARCFlowTests: XCTestCase {
         XCTAssertFalse(app.buttons["home.settings"].exists, "Setup comes before Home on first launch")
         screenshot("onboarding-welcome")
         start.tap()
-        // Setup asks your name first; it stays on this iPhone.
-        let name = app.textFields["onboarding.nameField"]
-        XCTAssertTrue(name.waitForExistence(timeout: 5))
-        name.tap()
-        name.typeText("Alex")
-        app.buttons["onboarding.saveName"].tap()
+        // Setup connects the box first; your name comes after its Wi-Fi.
+        XCTAssertFalse(app.textFields["onboarding.nameField"].exists)
         let plugged = app.buttons["onboarding.pluggedIn"]
         XCTAssertTrue(plugged.waitForExistence(timeout: 5))
         plugged.tap()

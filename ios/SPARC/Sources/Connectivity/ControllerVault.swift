@@ -74,7 +74,7 @@ final class ControllerVault: ControllerCredentialStore, @unchecked Sendable {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw ControllerConnectionError.unavailable("Unlock your iPhone to access the paired controller.") }
+        guard status == errSecSuccess, let data = result as? Data else { throw ControllerConnectionError.unavailable("Unlock your iPhone to access your SPARC box.") }
         return data
     }
     private func write(_ data: Data, account: String) throws {

@@ -590,7 +590,7 @@ private struct SPARCToastHost: ViewModifier {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var processing: Bool { store.busy || store.userRefreshInProgress || store.isReconnecting }
+    private var processing: Bool { (store.busy && !store.busyIsQuiet) || store.userRefreshInProgress || store.isReconnecting }
 
     private func traceFeedback(_ event: String) {
         #if DEBUG
@@ -624,7 +624,7 @@ private struct SPARCToastHost: ViewModifier {
             }
             .onChange(of: store.busy) { wasBusy, isBusy in
                 // Preserve action-specific confirmation when the page already supplied one.
-                if wasBusy, !isBusy, store.errorMessage == nil, message == nil { present("Done") }
+                if wasBusy, !isBusy, !store.busyIsQuiet, store.errorMessage == nil, message == nil { present("Done") }
             }
             .onAppear { traceFeedback("host-appear") }
             .onDisappear { traceFeedback("host-disappear") }
@@ -681,7 +681,13 @@ extension SPARCFormat {
         if seconds < 60 { return "Just now" }
         if seconds < 3600 { return "\(Int(seconds / 60)) min ago" }
         guard let hours = Int(exactly: floor(seconds / 3600)) else { return "Earlier" }
-        return "\(hours) h ago"
+        if hours < 24 { return "\(hours) h ago" }
+        // Past a day, days read better than a large number of hours ("33 days ago", not "791 h ago").
+        let days = hours / 24
+        if days == 1 { return "Yesterday" }
+        if days < 7 { return "\(days) days ago" }
+        let weeks = days / 7
+        return days < 60 ? (weeks == 1 ? "1 week ago" : "\(weeks) weeks ago") : "\(days / 30) months ago"
     }
 }
 
@@ -888,5 +894,15 @@ struct SPARCInfoRow: View {
         .sparcFont(15, weight: emphasized ? .semibold : .regular)
         .padding(.vertical, 11)
         .accessibilityElement(children: .combine)
+    }
+}
+
+extension View {
+    /// A text field's box: the same filled, outlined shape everywhere the owner types.
+    func sparcFieldBox() -> some View {
+        self.sparcFont(15)
+            .padding(.horizontal, 14).frame(minHeight: 50)
+            .background(SPARCTheme.control, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SPARCTheme.controlLine, lineWidth: 1))
     }
 }

@@ -11,6 +11,16 @@ struct SPARCApp: App {
         _provisioning = StateObject(wrappedValue: provisioning)
         // Stay connected to a paired Bluetooth box from launch, like headphones (UI tests use fixtures instead).
         if !ProcessInfo.processInfo.arguments.contains("--uitesting") { provisioning.holdSavedLinkAtLaunch() }
+        #if DEBUG
+        let launch = ProcessInfo.processInfo.arguments
+        if launch.contains("--uitesting"), launch.contains("--fake-box") {
+            func value(_ flag: String) -> String? {
+                launch.firstIndex(of: flag).flatMap { launch.indices.contains($0 + 1) ? launch[$0 + 1] : nil }
+            }
+            provisioning.useFakeBox(wifi: value("--fake-wifi") ?? "home", nearby: launch.contains("--fake-box-nearby"),
+                                    code: value("--fake-box-code"))
+        }
+        #endif
         OnboardingState.migrate(hasController: provisioning.savedController != nil)
         var store: AppStore?
         #if DEBUG

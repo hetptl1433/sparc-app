@@ -24,6 +24,10 @@ actor HistoryInterfaceFixture: ControllerClient {
     /// Charging on, no home saved yet (as at setup).
     private let teslaLocationOff: Bool
     private let teslaOwnSchedule: Bool
+    /// `--tesla-options signed-out` (no `--tesla-car`): a box as a new owner finds it, Tesla ready on the box but no
+    /// account signed in; `no-tesla`: a box without the Tesla files. Without either, no car links are sent.
+    private let teslaSignedOut: Bool
+    private let teslaMissing: Bool
     private var teslaHomeLabel: String?
     private var teslaLimit = 80.0
     /// `--unpriced-energy`: part of the session was charged while the Pi had no electricity prices.
@@ -41,6 +45,8 @@ actor HistoryInterfaceFixture: ControllerClient {
         self.requestDelay = requestDelay
         teslaLocationOff = teslaOptions.contains("location-off")
         teslaOwnSchedule = teslaOptions.contains("own-schedule")
+        teslaSignedOut = teslaOptions.contains("signed-out")
+        teslaMissing = teslaOptions.contains("no-tesla")
         self.chargingQuestion = ["routine", "unusual"].contains(chargingQuestion ?? "") ? chargingQuestion : nil
         self.teslaRoutine = teslaRoutine
         self.profileName = profileName
@@ -108,6 +114,13 @@ actor HistoryInterfaceFixture: ControllerClient {
                              chargeState: reading, permissions: .init(location: teslaExtras && !teslaLocationOff, wake: teslaExtras),
                              homeSet: teslaHomeSet,
                              home: teslaHomeSet ? .init(source: teslaHomeLabel == nil ? "car" : "address", label: teslaHomeLabel) : nil))
+        } else if teslaSignedOut || teslaMissing {
+            settings.connections = ControllerConnections(revision: 1, mode: .virtual, activeMode: .virtual,
+                virtual: .init(model: .cybertruck, batteryPercent: 20, pluggedIn: true),
+                smartPlug: .init(address: nil, vehicleSource: .virtual, status: "not_configured"),
+                tesla: .init(configured: teslaSignedOut, authorized: false, status: teslaSignedOut ? "not_authorized" : "not_configured",
+                             vehicleName: nil, error: nil, vehicleId: nil, vehicles: nil, keyPairingURL: nil,
+                             commandsReady: nil, keyPaired: nil, chargeState: nil))
         }
         return settings
     }

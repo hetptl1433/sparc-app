@@ -119,7 +119,7 @@ final class OwnerSetupTests: XCTestCase {
     #endif
 }
 
-/// Check my setup and Find plugs: what a test owner sees when setting SPARC up alone.
+/// Connection icon checks and Find plugs: what a test owner sees when setting SPARC up alone.
 final class SetupCheckTests: XCTestCase {
     private func connections(teslaConfigured: Bool = true, authorized: Bool = false, vehicleId: String? = nil,
                              keyPaired: Bool? = nil, plugAddress: String? = nil, plugVerified: Bool? = nil) -> ControllerConnections {
@@ -145,7 +145,6 @@ final class SetupCheckTests: XCTestCase {
         XCTAssertEqual(items[0].fix, .box)
         XCTAssertTrue(items[0].detail.contains("0000"))
         XCTAssertEqual(states(items), ["box": .todo, "tesla": .waiting, "plug": .optional])
-        XCTAssertEqual(SetupCheck.summary(items), "2 things left")
     }
 
     func testTeslaStepsGoSignInThenCarThenApprovalThenReady() {
@@ -174,8 +173,31 @@ final class SetupCheckTests: XCTestCase {
         let all = SetupCheck.items(paired: true, reachable: true, boxName: "SPARC-AEE2", transport: "Wi-Fi",
                                    connections: connections(authorized: true, vehicleId: "1", keyPaired: true),
                                    connectionsStale: false)
-        XCTAssertEqual(SetupCheck.summary(all), "Everything works")
         XCTAssertEqual(all[0].detail, "Connected · SPARC-AEE2 over Wi-Fi")
+    }
+
+    func testWiFiLineShowsOnlyWhatTheBoxReported() {
+        func items(_ wifi: ControllerStatus.WiFi?, clock: TimeInterval? = nil) -> [SetupCheck] {
+            SetupCheck.items(paired: true, reachable: true, boxName: "SPARC-AEE2", transport: "Bluetooth",
+                             connections: connections(), connectionsStale: false, wifi: wifi, clockOffset: clock)
+        }
+        XCTAssertFalse(items(nil).map(\.id).contains("wifi"))
+        let on = items(.init(connected: true, ssid: "Home", canSetUp: false))
+        XCTAssertEqual(on.map(\.id), ["box", "wifi", "tesla", "plug"])
+        XCTAssertEqual(on[1].state, .ok)
+        XCTAssertEqual(on[1].detail, "On Home")
+        XCTAssertEqual(on[1].fix, .wifi)
+        // An older box says "connected" with no network when no Wi-Fi is in reach.
+        let unnamed = items(.init(connected: true, ssid: nil, canSetUp: false))[1]
+        XCTAssertEqual(unnamed.state, .todo)
+        XCTAssertTrue(unnamed.detail.contains("Not on Wi-Fi"))
+        let noInternet = items(.init(connected: true, ssid: "Home", canSetUp: false), clock: 3_600)[1]
+        XCTAssertEqual(noInternet.state, .todo)
+        XCTAssertTrue(noInternet.detail.contains("no internet"))
+        // Not paired: no Wi-Fi line at all.
+        XCTAssertFalse(SetupCheck.items(paired: false, reachable: false, boxName: nil, transport: "Bluetooth", connections: nil,
+                                        connectionsStale: false, wifi: .init(connected: false, ssid: nil, canSetUp: true))
+            .map(\.id).contains("wifi"))
     }
 
     func testAnUnreachableBoxWaitsAndHidesItsLastSavedState() {

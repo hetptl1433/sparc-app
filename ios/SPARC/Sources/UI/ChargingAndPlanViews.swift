@@ -1543,7 +1543,7 @@ private struct WeeklyRoutineCard: View {
                     .accessibilityIdentifier("schedule.validation")
             }
 
-            SPARCActionButton(title: justSaved ? "Saved to your home controller" : saveTitle,
+            SPARCActionButton(title: justSaved ? "Saved to your SPARC box" : saveTitle,
                               symbol: justSaved ? "checkmark" : nil,
                               kind: justSaved ? .tinted : .primary,
                               height: 56, busy: busy, action: onSave)

@@ -105,27 +105,31 @@ private extension HistorySession {
     }
 }
 
-private struct TeslaHistoryEmpty: View {
+/// Nothing to show yet: an icon and three words, nothing else.
+struct NoDataYet: View {
     var body: some View {
-        Text("No charges yet").sparcFont(20, weight: .semibold)
-            .foregroundStyle(SPARCTheme.muted)
-            .frame(maxWidth: .infinity, minHeight: 120)
-            .accessibilityIdentifier("history.teslaEmpty")
+        VStack(spacing: 12) {
+            Image(systemName: "chart.bar.xaxis").font(.system(size: 34, weight: .semibold))
+                .foregroundStyle(SPARCTheme.tertiary)
+                .accessibilityHidden(true)
+            Text("No data yet").sparcFont(17, weight: .semibold).foregroundStyle(SPARCTheme.muted)
+        }
+        .frame(maxWidth: .infinity, minHeight: 320)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("results.empty")
     }
 }
 
-/// Says nothing while synced; a short line only when results are saved copies or can't refresh.
+/// Says nothing while synced; "Not up to date" only over saved results that couldn't refresh.
 private struct ResultsStatus: View {
     let stale: Bool
     let loading: Bool
-    let message: String?
     var body: some View {
         if loading {
             ProgressView().tint(SPARCTheme.spark)
         } else if stale {
-            Label(message ?? "Offline · showing saved results", systemImage: "wifi.slash")
+            Label("Not up to date", systemImage: "wifi.slash")
                 .sparcFont(12, weight: .semibold).foregroundStyle(SPARCTheme.warning)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -133,8 +137,9 @@ private struct ResultsStatus: View {
 private struct TeslaHistoryFreshness: View {
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        ResultsStatus(stale: store.teslaHistoryIsStale, loading: store.loadingTeslaHistory,
-                      message: store.teslaHistoryMessage)
+        // With nothing saved, a failed refresh is just "No data yet".
+        let saved = !(store.selectedTeslaHistory?.sessions.isEmpty ?? true)
+        ResultsStatus(stale: saved && store.teslaHistoryIsStale, loading: store.loadingTeslaHistory)
             .accessibilityIdentifier("history.teslaFreshness")
     }
 }
@@ -175,7 +180,7 @@ private struct TeslaSavingsContent: View {
             .sparcSurface(radius: 26)
             ControllerWeekChart(week: week, metric: .cost)
         } else if !store.loadingTeslaHistory {
-            TeslaHistoryEmpty()
+            NoDataYet()
         }
     }
 }
@@ -186,7 +191,7 @@ private struct TeslaSessionsContent: View {
     var body: some View {
         TeslaHistoryFreshness()
         let sessions = store.selectedTeslaHistory?.sessions ?? []
-        if sessions.isEmpty, !store.loadingTeslaHistory { TeslaHistoryEmpty() }
+        if sessions.isEmpty, !store.loadingTeslaHistory { NoDataYet() }
         ForEach(sessions) { session in
             Button { selected = session } label: {
                 RecordCard(date: session.start,
@@ -209,7 +214,7 @@ private struct TeslaSessionsContent: View {
 private struct HistoryFreshness: View {
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        ResultsStatus(stale: store.historyIsStale && store.historyUpdatedAt != nil, loading: false, message: nil)
+        ResultsStatus(stale: store.historyIsStale && store.historyUpdatedAt != nil && !store.historySessions.isEmpty, loading: false)
             .accessibilityIdentifier("history.freshness")
     }
 }
@@ -334,9 +339,8 @@ struct ControllerRecordsView: View {
         HistoryFreshness()
         if !store.historySessions.isEmpty {
             Text("Recent sessions").sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.muted).padding(.top, 6)
-        } else if store.combinedSavings == nil, !store.loadingHistory {
-            Text("No charges yet").sparcFont(20, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-                .frame(maxWidth: .infinity, minHeight: 120)
+        } else if store.combinedSavings?.nights.isEmpty ?? true, !store.loadingHistory {
+            NoDataYet()
         }
         ForEach(store.historySessions) { session in
             Button { selected = session } label: {

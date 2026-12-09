@@ -102,7 +102,7 @@ struct ControllerSetupView: View {
             manager.keepsPreviousController = true
             if startedHere && manager.stage != .ready { manager.cancel() }
         }
-        .confirmationDialog("Connect another controller?", isPresented: $confirmAnother, titleVisibility: .visible) {
+        .confirmationDialog("Connect another SPARC box?", isPresented: $confirmAnother, titleVisibility: .visible) {
             Button("Keep both") {
                 manager.keepsPreviousController = true
                 startSearch()
@@ -119,7 +119,7 @@ struct ControllerSetupView: View {
         }
     }
 
-    private var savedName: String { manager.savedController?.bluetoothName ?? "your controller" }
+    private var savedName: String { manager.savedController?.bluetoothName ?? "your SPARC box" }
 
     /// With a controller already saved, searching for another one asks first whether to keep it.
     private func connectAnother() {
@@ -156,16 +156,16 @@ struct ControllerSetupView: View {
 
     private var heroTitle: String {
         if needsKey { return manager.acceptsPairingCode ? "Enter the pairing code" : "Enter the setup key" }
-        if phase == .found { return visibleDevices.count > 1 ? "Found your controllers" : "Found your controller" }
+        if phase == .found { return visibleDevices.count > 1 ? "Found your SPARC boxes" : "Found your SPARC box" }
         if stage == .scanning { return "Looking nearby…" }
-        if noControllerFound { return "No controller found" }
-        return "Meet your home controller."
+        if noControllerFound { return "No SPARC box found" }
+        return "Meet your SPARC box."
     }
 
     private var heroSubtitle: String? {
         if needsKey {
             return manager.acceptsPairingCode ? "Enter the code or 64-character setup key."
-                : "This controller has no pairing code. Enter its 64-character setup key."
+                : "This SPARC box has no pairing code. Enter its 64-character setup key."
         }
         if phase != .found, stage != .scanning, noControllerFound { return "Bring it nearby, then search again." }
         return nil
@@ -181,7 +181,7 @@ struct ControllerSetupView: View {
         case .connecting where connectedName != nil:
             return [("Connecting over Bluetooth", .active), ("Securing the connection", .pending)]
         default:
-            return [("Connecting to your controller", .active)]
+            return [("Connecting to your SPARC box", .active)]
         }
     }
 
@@ -253,7 +253,7 @@ struct ControllerSetupView: View {
     private var doneHero: some View {
         let overBluetooth = manager.savedController?.bluetoothPeripheralID != nil
         // The Bluetooth name (SPARC-XXXX) is what the Pi advertises and what the nearby list showed.
-        let name = manager.savedController?.displayName ?? "Your home controller"
+        let name = manager.savedController?.displayName ?? "Your SPARC box"
         return VStack(spacing: 0) {
             ZStack {
                 Circle().fill(SPARCTheme.spark)
@@ -336,7 +336,7 @@ struct ControllerSetupView: View {
                         .foregroundStyle(SPARCTheme.spark)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Status & Wi-Fi").sparcFont(15, weight: .semibold)
+                        Text("Wi-Fi & Status").sparcFont(15, weight: .semibold)
                     }
                     Spacer(minLength: 8)
                     Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold))
@@ -354,7 +354,7 @@ struct ControllerSetupView: View {
         if phase != .done {
             quietButton("Open iPhone permissions", size: 12.5) { openIPhoneSettings() }
         } else {
-            quietButton("Connect to another controller") { connectAnother() }
+            quietButton("Connect to another SPARC box") { connectAnother() }
                 .accessibilityIdentifier("setup.replace")
         }
     }
@@ -378,12 +378,12 @@ struct ControllerSetupView: View {
                 quietButton("Cancel") { cancelSetup() }
             } else if hasSaved && !searched {
                 // A controller is saved: the big button finds a different one, after asking to keep or replace it.
-                SPARCActionButton(title: "Connect to another controller",
+                SPARCActionButton(title: "Connect to another SPARC box",
                                   symbol: "plus", kind: .primary, height: 58, busy: working) { connectAnother() }
                     .shadow(color: SPARCTheme.spark.opacity(0.3), radius: 15, y: 10)
                     .accessibilityIdentifier("setup.scan")
             } else {
-                SPARCActionButton(title: searched ? "Search again" : "Search for controllers",
+                SPARCActionButton(title: searched ? "Search again" : "Search for SPARC boxes",
                                   symbol: "magnifyingglass", kind: .primary, height: 58, busy: working) { startSearch() }
                     .shadow(color: SPARCTheme.spark.opacity(0.3), radius: 15, y: 10)
                     .accessibilityIdentifier("setup.scan")
@@ -567,8 +567,8 @@ struct ControllerSetupView: View {
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 14) {
             if manager.controllerForSetup?.bluetoothPeripheralID != nil {
-                Label("Reconnect to last controller", systemImage: "arrow.clockwise").sparcFont(15, weight: .semibold)
-                Text("\(manager.controllerForSetup?.bluetoothName ?? "Your Pi") · Bluetooth")
+                Label("Reconnect to last SPARC box", systemImage: "arrow.clockwise").sparcFont(15, weight: .semibold)
+                Text("\(manager.controllerForSetup?.bluetoothName ?? "Your SPARC box") · Bluetooth")
                     .sparcFont(13).foregroundStyle(SPARCTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("setup.savedName")
@@ -579,7 +579,7 @@ struct ControllerSetupView: View {
                 }
                 .accessibilityIdentifier("setup.connectBluetooth")
             } else {
-                Label("Reconnect to last controller", systemImage: "network").sparcFont(15, weight: .semibold)
+                Label("Reconnect to last SPARC box", systemImage: "network").sparcFont(15, weight: .semibold)
                 setupField("sparc.local or local IP", text: $host, field: .host)
                     .keyboardType(.URL).accessibilityIdentifier("setup.host")
                 SPARCActionButton(title: "Connect over home network", symbol: "network", kind: .tinted, height: 52, busy: working) {
@@ -600,7 +600,7 @@ struct ControllerSetupView: View {
     /// Controllers paired before and kept on this iPhone. Switching makes one the controller SPARC uses.
     private var otherControllersCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Other saved controllers", systemImage: "rectangle.stack").sparcFont(15, weight: .semibold)
+            Label("Other saved SPARC boxes", systemImage: "rectangle.stack").sparcFont(15, weight: .semibold)
             ForEach(manager.otherControllers, id: \.deviceID) { other in
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
