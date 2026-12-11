@@ -118,6 +118,16 @@ final class AppStore: ObservableObject {
         guard owner == controllerID(), requestRevision == revision, !isDemo else { throw ControllerConnectionError.cancelled }
         return page
     }
+    func chargeForecast() async throws -> ControllerChargeForecast {
+        let profile = activeCarProfileID, requestRevision = revision
+        guard hasPairedController else { throw ControllerConnectionError.notPaired }
+        let forecast = try await client.fetchChargeForecast()
+        try forecast.validate()
+        guard profile == activeCarProfileID, requestRevision == revision, !isDemo else {
+            throw ControllerConnectionError.cancelled
+        }
+        return forecast
+    }
 
     lazy var sleepCalendar = AppleSleepCalendar(defaults: defaults)
     var calendarControllerID: String? { controllerID() }

@@ -33,6 +33,32 @@ final class SnapshotValidationTests: XCTestCase {
         try older.validate()
     }
 
+    func testChargeForecastDecodesPartialWindowsNegativePricesAndUnknownHours() throws {
+        let data = Data("""
+        {
+          "generatedAt": "2026-12-12T04:45:00.123456Z",
+          "dayEnd": "2026-12-12T06:00:00Z",
+          "includesDelivery": true,
+          "hours": [
+            {"start": "2026-12-12T04:00:00Z", "priceCents": -1.25},
+            {"start": "2026-12-12T05:00:00Z", "priceCents": null}
+          ],
+          "planUpdatedAt": "2026-12-12T04:45:00Z",
+          "reason": "price_plan",
+          "manualState": null,
+          "plannedCostUSD": -0.02,
+          "intervals": [{"start": "2026-12-12T04:45:00.123456Z", "end": "2026-12-12T04:55:00Z"}]
+        }
+        """.utf8)
+        var forecast = try ControllerJSON.decoder.decode(ControllerChargeForecast.self, from: data)
+        try forecast.validate()
+        XCTAssertEqual(forecast.hours[0].priceCents, -1.25)
+        XCTAssertNil(forecast.hours[1].priceCents)
+        XCTAssertEqual(forecast.intervals[0].start, forecast.generatedAt)
+        forecast.intervals[0].end = forecast.dayEnd.addingTimeInterval(1)
+        XCTAssertThrowsError(try forecast.validate())
+    }
+
     func testChargingPresentationUsesActualStateDespiteFutureOptimizerPlan() {
         var snapshot = presentationSnapshot(.charging)
         snapshot.smartCharging = true

@@ -102,8 +102,8 @@ def render() -> tuple[str, str]:
     ])
     for index, target in enumerate(source_sets):
         settings: dict[str, object] = {
-            "CODE_SIGN_STYLE": "Automatic", "CURRENT_PROJECT_VERSION": "24",
-            "MARKETING_VERSION": "0.3.0", "PRODUCT_NAME": "$(TARGET_NAME)",
+            "CODE_SIGN_STYLE": "Automatic", "CURRENT_PROJECT_VERSION": "25",
+            "MARKETING_VERSION": "0.3.1", "PRODUCT_NAME": "$(TARGET_NAME)",
             "PRODUCT_BUNDLE_IDENTIFIER": "com.hetpatel.sparc" + ("" if target == "SPARC" else "." + target),
             "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator", "TARGETED_DEVICE_FAMILY": "1",
             "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/Frameworks",
