@@ -36,8 +36,7 @@ final class AddressSearch: NSObject, ObservableObject, MKLocalSearchCompleterDel
     func place(for completion: MKLocalSearchCompletion) async throws -> HomePlace {
         let response = try await MKLocalSearch(request: MKLocalSearch.Request(completion: completion)).start()
         guard let item = response.mapItems.first else { throw HomeRequest.Problem.place }
-        let coordinate: CLLocationCoordinate2D
-        if #available(iOS 26, *) { coordinate = item.location.coordinate } else { coordinate = item.placemark.coordinate }
+        let coordinate = item.placemark.coordinate
         let label = [completion.title, completion.subtitle].filter { !$0.isEmpty }.joined(separator: ", ")
         let place = HomePlace(latitude: coordinate.latitude, longitude: coordinate.longitude, label: label)
         try place.validate()
