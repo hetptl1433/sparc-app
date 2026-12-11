@@ -26,6 +26,7 @@ protocol ControllerClient: Sendable {
     func fetchSnapshot() async throws -> ChargeSnapshot
     func fetchSettings() async throws -> ControllerSettings
     func fetchRates(day: String) async throws -> ControllerRatePage
+    func fetchChargeForecast() async throws -> ControllerChargeForecast
     func fetchCombinedSavings(kind: String) async throws -> CombinedSavingsReport
     func saveSleepWindows(_ value: SleepWindowUpdate) async throws
     func saveWeekly(_ value: WeeklySchedule) async throws
@@ -114,6 +115,9 @@ extension ControllerClient {
     }
     func fetchRates(day: String) async throws -> ControllerRatePage {
         throw ControllerConnectionError.unavailable("Update the Pi's SPARC software to see hourly rate history.")
+    }
+    func fetchChargeForecast() async throws -> ControllerChargeForecast {
+        throw ControllerConnectionError.unavailable("Update your SPARC stick to see the charging forecast.")
     }
     func activateConnection(_ mode: ControllerConnectionMode) async throws {
         throw ControllerConnectionError.unavailable("Update the controller to select the active charging provider.")
@@ -235,6 +239,9 @@ actor LocalControllerClient: ControllerClient {
     }
     func fetchRates(day: String) async throws -> ControllerRatePage {
         try decode(try await exchange(operation: "get_rates", body: ["day": .string(day)]))
+    }
+    func fetchChargeForecast() async throws -> ControllerChargeForecast {
+        try decode(try await exchange(operation: "get_charge_forecast"))
     }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
         var body: [String: WireValue] = ["limit": .number(8)]
@@ -617,6 +624,12 @@ actor ControllerClientRouter: ControllerClient {
             return try decode(try await exchangeNearby(controller: controller, operation: "get_rates", body: ["day": .string(day)]))
         }
         return try await lan.fetchRates(day: day)
+    }
+    func fetchChargeForecast() async throws -> ControllerChargeForecast {
+        if let controller = try bluetoothController() {
+            return try decode(try await exchangeNearby(controller: controller, operation: "get_charge_forecast", body: [:]))
+        }
+        return try await lan.fetchChargeForecast()
     }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
         if let controller = try bluetoothController() {

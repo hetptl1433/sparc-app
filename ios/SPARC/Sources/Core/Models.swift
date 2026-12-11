@@ -430,6 +430,43 @@ struct ScheduleGoal: Equatable, Sendable {
     var isOverride: Bool
 }
 
+struct ControllerChargeForecast: Decodable, Sendable {
+    struct Hour: Decodable, Identifiable, Sendable {
+        var start: Date
+        var priceCents: Double?
+        var id: Date { start }
+        var end: Date { start.addingTimeInterval(3600) }
+    }
+
+    struct Interval: Decodable, Identifiable, Sendable {
+        var start: Date
+        var end: Date
+        var id: Date { start }
+    }
+
+    var generatedAt: Date
+    var dayEnd: Date
+    var includesDelivery: Bool
+    var hours: [Hour]
+    var planUpdatedAt: Date?
+    var reason: String?
+    var manualState: String?
+    var plannedCostUSD: Double?
+    var intervals: [Interval]
+
+    func validate() throws {
+        guard (1...25).contains(hours.count), let first = hours.first, let last = hours.last,
+              first.start <= generatedAt, generatedAt < first.end, last.end == dayEnd,
+              plannedCostUSD?.isFinite != false,
+              hours.allSatisfy({ $0.priceCents?.isFinite != false }),
+              zip(hours, hours.dropFirst()).allSatisfy({ $0.0.end == $0.1.start }),
+              intervals.allSatisfy({ generatedAt <= $0.start && $0.start < $0.end && $0.end <= dayEnd }),
+              zip(intervals, intervals.dropFirst()).allSatisfy({ $0.0.end < $0.1.start }) else {
+            throw SnapshotError.invalid
+        }
+    }
+}
+
 struct ChargeSnapshot: Codable, Equatable, Sendable {
     var state: ChargeState
     var batteryPercent: Int

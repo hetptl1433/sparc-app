@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 // The Charge and Plan tabs, plus the schedule screens reached from Home and Settings.
 // Calm motion: the only animations here are press feedback, short ease-out state changes
@@ -760,20 +761,31 @@ private let chargingRhythmTitle = "Your charging rhythm."
 
 struct PlanView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var showsForecast = false
     var onTeslaControls: () -> Void = {}
     var onConnection: () -> Void = {}
 
     var body: some View {
-        if store.teslaChargesManually {
-            teslaPlan
-        } else {
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            if !store.isDemo {
+                Button { showsForecast = true } label: {
+                    Label("Rest-of-day forecast", systemImage: "chart.xyaxis.line")
+                        .sparcFont(14, weight: .semibold)
+                        .frame(minHeight: 44)
+                }
+                .foregroundStyle(SPARCTheme.spark)
+                .accessibilityIdentifier("plan.forecast")
+            }
+            if store.teslaChargesManually {
+                teslaPlan
+            } else {
                 if !store.isDemo { ScheduleSourceControl(link: store.sleepCalendar) }
                 if store.sleepCalendarStatus?.enabled == true { AppleCalendarPlanView() }
                 else if store.activeCampaign != nil { CampaignPlanView() }
                 else { PlanContent(initial: store.weekly) }
             }
         }
+        .sheet(isPresented: $showsForecast) { ChargeForecastView() }
     }
 
     private var teslaPlan: some View {
@@ -799,6 +811,155 @@ struct PlanView: View {
                 .frame(minHeight: 44)
         }
         .refreshable { await store.refreshTeslaChargingScreen() }
+    }
+}
+
+private struct ChargeForecastView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var forecast: ControllerChargeForecast?
+    @State private var errorMessage: String?
+    @State private var loading = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let forecast {
+                    Section {
+                        Text(forecast.includesDelivery ? "ComEd supply + Time-of-Day delivery" : "ComEd supply")
+                        Text("Chicago time · Updated \(SPARCFormat.time(forecast.generatedAt))")
+                            .foregroundStyle(.secondary)
+                        if !forecast.intervals.isEmpty || forecast.hours.contains(where: { $0.priceCents != nil }) {
+                            priceChart(forecast)
+                        }
+                    } footer: {
+                        Text("Estimated rates in ¢/kWh. Other bill charges are excluded.")
+                    }
+                    Section("SPARC charging plan") {
+                        Text(planMessage(forecast))
+                        ForEach(forecast.intervals) { interval in
+                            Label(SPARCFormat.window(interval.start, interval.end), systemImage: "bolt.fill")
+                                .foregroundStyle(SPARCTheme.spark)
+                        }
+                        if let cost = forecast.plannedCostUSD {
+                            LabeledContent("Estimated cost through midnight", value: SPARCFormat.money(cost))
+                        }
+                        if let updated = forecast.planUpdatedAt {
+                            Text("Plan updated \(SPARCFormat.time(updated))").foregroundStyle(.secondary)
+                        }
+                    }
+                    Section("Hourly forecast") {
+                        ForEach(forecast.hours) { hour in
+                            LabeledContent(hourLabel(hour.start), value: hour.priceCents.map {
+                                "\(SPARCFormat.decimal($0, digits: 2)) ¢/kWh"
+                            } ?? "Unavailable")
+                        }
+                    }
+                } else if let errorMessage {
+                    Text(errorMessage)
+                    Button("Try again") { Task { await load() } }
+                } else {
+                    ProgressView("Loading forecast…")
+                }
+            }
+            .navigationTitle("Rest-of-day forecast")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+            .refreshable { await load() }
+            .task {
+                while !Task.isCancelled {
+                    await load()
+                    do { try await Task.sleep(for: .seconds(60)) }
+                    catch { return }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(SPARCTheme.spark)
+    }
+
+    private func priceChart(_ forecast: ControllerChargeForecast) -> some View {
+        let prices = forecast.hours.compactMap(\.priceCents)
+        let low = min(0, prices.min() ?? 0)
+        let high = max(1, prices.max() ?? 1)
+        return Chart {
+            ForEach(forecast.intervals) { interval in
+                RectangleMark(xStart: .value("Start", interval.start), xEnd: .value("End", interval.end),
+                              yStart: .value("Low", low), yEnd: .value("High", high))
+                    .foregroundStyle(SPARCTheme.spark.opacity(0.25))
+            }
+            ForEach(forecast.hours) { hour in
+                if let price = hour.priceCents {
+                    RuleMark(xStart: .value("Start", max(hour.start, forecast.generatedAt)),
+                             xEnd: .value("End", hour.end), y: .value("Price", price))
+                        .foregroundStyle(.white)
+                        .lineStyle(StrokeStyle(lineWidth: 3))
+                }
+            }
+        }
+        .chartXScale(domain: forecast.generatedAt...forecast.dayEnd)
+        .chartYScale(domain: low...high)
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 3)) { value in
+                AxisValueLabel {
+                    if let date = value.as(Date.self) { Text(SPARCFormat.time(date)) }
+                }
+            }
+        }
+        .chartYAxisLabel("¢/kWh")
+        .frame(height: 170)
+        .accessibilityHidden(true)
+    }
+
+    private func hourLabel(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = SPARCFormat.zone
+        formatter.dateFormat = "h a z"
+        return formatter.string(from: date)
+    }
+
+    private func planMessage(_ forecast: ControllerChargeForecast) -> String {
+        switch forecast.manualState {
+        case "charging": return "Charge now is active. Green shows the automatic plan."
+        case "paused": return "Charging is paused. Green shows the automatic plan."
+        case "waiting": return "Charging was ended manually. Green shows the automatic plan."
+        default: break
+        }
+        if forecast.reason == "target_reached" { return "The battery is already at the target." }
+        if forecast.intervals.isEmpty { return "No price-based charging is scheduled before midnight." }
+        switch forecast.reason {
+        case "infeasible_deadline":
+            return "SPARC plans to charge as early as possible. There isn’t enough time to reach the target before departure."
+        case "deadline_protection", "grid_conversion_deadline_protection":
+            return "SPARC plans to charge early to protect your departure target."
+        case "missing_forecast_deadline_protection":
+            return "Some prices are missing, so SPARC plans to charge early to protect your departure target."
+        case "day_ahead_plan_live_reading_missing":
+            return "Green shows the charging times selected using day-ahead prices while live prices are unavailable."
+        default:
+            return "Green shows the charging times SPARC selected using the current price forecast."
+        }
+    }
+
+    @MainActor
+    private func load() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let updated = try await store.chargeForecast()
+            guard !Task.isCancelled else { return }
+            forecast = updated
+            errorMessage = nil
+        } catch {
+            guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
+            forecast = nil
+            if error.localizedDescription.contains("does not support that operation") {
+                errorMessage = "Update your SPARC stick to see the charging forecast."
+            } else {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
