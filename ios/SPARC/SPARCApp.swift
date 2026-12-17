@@ -3,8 +3,11 @@ import AppIntents
 
 @main
 struct SPARCApp: App {
+    @UIApplicationDelegateAdaptor(SPARCAppDelegate.self) private var appDelegate
     @StateObject private var store: AppStore
     @StateObject private var provisioning: ProvisioningManager
+    @StateObject private var remote: RemoteAccess
+    @StateObject private var updates: SoftwareUpdates
 
     init() {
         let provisioning = ProvisioningManager()
@@ -26,10 +29,18 @@ struct SPARCApp: App {
         #if DEBUG
         store = Self.historyInterfaceTestStore()
         #endif
-        let shared = store ?? AppStore(client: ControllerClientRouter(bluetooth: provisioning),
+        // Away from home, a box with remote access on is reached through the SPARC relay.
+        let relay: (any RemoteControllerTransport)? = RemoteAccess.isAvailable ? RemoteRelay.shared : nil
+        let shared = store ?? AppStore(client: ControllerClientRouter(bluetooth: provisioning, remote: relay),
                                        controllerID: { provisioning.savedController?.deviceID },
                                        controllerNameProvider: { provisioning.savedController?.displayName })
         _store = StateObject(wrappedValue: shared)
+        _remote = StateObject(wrappedValue: RemoteAccess(store: shared, provisioning: provisioning))
+        // Software updates for the box in use: every answer comes from the box itself.
+        let updates = SoftwareUpdates(client: { shared.client },
+                                      currentBox: { shared.isDemo ? nil : shared.calendarControllerID?.lowercased() })
+        updates.follow(provisioning.$savedController.map { $0?.deviceID.lowercased() })
+        _updates = StateObject(wrappedValue: updates)
         // Siri and Shortcuts act through this same store, so a spoken request and a tap never race each other.
         AppDependencyManager.shared.add(dependency: shared)
     }
@@ -65,10 +76,15 @@ struct SPARCApp: App {
             SPARCRootView()
                 .environmentObject(store)
                 .environmentObject(provisioning)
+                .environmentObject(remote)
+                .environmentObject(updates)
+                .environmentObject(PushAlerts.shared)
                 .preferredColorScheme(.dark)
                 .onOpenURL { url in Task { await store.handleTeslaCallback(url) } }
                 .task(id: scenePhase) {
+                    if scenePhase == .background { remote.appMovedToBackground() }
                     guard scenePhase == .active else { return }
+                    remote.appBecameActive()
                     // Opening the app reads everything; after that the loop stays light.
                     await store.refresh()
                     while !Task.isCancelled {

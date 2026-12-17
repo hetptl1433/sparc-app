@@ -237,3 +237,159 @@ struct RoutineSetupForm: View {
         .accessibilityIdentifier("onboarding.day.\(day)")
     }
 }
+
+struct PersonalChargingView: View {
+    @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var push: PushAlerts
+    @EnvironmentObject private var remote: RemoteAccess
+    @State private var loading = true
+    @State private var changing: ChargingAlert?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let error = store.errorMessage ?? store.chargingHabitsMessage {
+                    Text(error).foregroundStyle(SPARCTheme.warning)
+                }
+                if store.supportsChargingInsights, let habits = store.chargingHabits, let alerts = habits.alerts {
+                    if let data = habits.insights {
+                        ChargingAdviceCard()
+                        weeklyCard(data)
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Notifications").sparcFont(18, weight: .bold)
+                        ForEach(ChargingAlert.allCases, id: \.self) { kind in
+                            Divider()
+                            toggle(kind, alerts)
+                        }
+                    }
+                    .padding(16).sparcSurface(radius: 22)
+                    if !alerts.linked || !remote.signedIn {
+                        NavigationLink("Link your account for notifications") { AccountView() }
+                            .foregroundStyle(SPARCTheme.spark)
+                    } else if push.allowed != true {
+                        Button(push.denied ? "Open iPhone notification settings" : "Allow alerts on this iPhone") {
+                            Task { await remote.enableAlerts() }
+                        }.foregroundStyle(SPARCTheme.spark)
+                    }
+                    detail("These switches apply to this Tesla on this iPhone. Push alerts require an approved box and notification permission. Times are Central.")
+                } else if loading {
+                    ProgressView("Checking your box…")
+                } else {
+                    detail("Connect to your active Tesla and update the SPARC box to see charging insights.")
+                }
+            }
+            .frame(maxWidth: 640, alignment: .leading)
+            .padding(16)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .navigationTitle("Charging insights")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: store.activeCarProfileID) {
+            await store.refreshChargingHabits()
+            loading = false
+        }
+        .refreshable { await store.refreshChargingHabits() }
+    }
+
+    private func detail(_ text: String) -> some View {
+        Text(text).sparcFont(13.5).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func weeklyCard(_ data: ChargingInsights) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Last 7 nights").sparcFont(18, weight: .bold)
+            if let week = data.weekly {
+                Text("\(SPARCFormat.decimal(week.energyKWh)) kWh added")
+                    .sparcFont(24, weight: .bold).foregroundStyle(SPARCTheme.spark)
+                if let cost = week.costUSD {
+                    detail("\(SPARCFormat.money(cost)) supply cost")
+                }
+                if let saved = week.savedUSD {
+                    detail("\(SPARCFormat.money(abs(saved))) \(saved >= 0 ? "saved" : "extra") compared with fixed supply")
+                }
+            } else {
+                detail("Your total will appear when SPARC has complete charging records.")
+            }
+            Divider().padding(.vertical, 4)
+            if let estimate = data.learned {
+                Text("Looking ahead").sparcFont(16, weight: .semibold)
+                if let kWh = estimate.weeklyKWh {
+                    Text("About \(SPARCFormat.decimal(kWh)) kWh to replenish over a typical week")
+                        .sparcFont(16, weight: .semibold)
+                }
+                detail("Tomorrow’s estimated use is \(estimate.tomorrowPercent)% of your battery. Based on \(data.days) observations over the past 90 days, with more weight on the last 14 days.")
+            } else if data.days < 14 {
+                Text("Learning your routine · \(data.days) of 14 days").sparcFont(15, weight: .semibold)
+                ProgressView(value: Double(data.days), total: 14).tint(SPARCTheme.spark)
+            } else {
+                detail("Waiting for more recent charging history to update your estimate.")
+            }
+            detail("SPARC estimates driving and parked use from battery changes between charges. Suggestions leave your schedule and target in your control.")
+            detail("Updated \(data.asOf.formatted(date: .abbreviated, time: .shortened))")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16).sparcSurface(radius: 22)
+        .accessibilityIdentifier("insights.weeklyCard")
+    }
+
+    private func toggle(_ kind: ChargingAlert, _ settings: ChargingAlertSettings) -> some View {
+        let copy: (String, String) = switch kind {
+        case .advice: ("Evening advice", "After 5 PM when prices are high and your battery reading is fresh.")
+        case .daily: ("Daily recap", "After 8 AM following a charge, with energy, cost and savings when available.")
+        case .weekly: ("Weekly summary", "Monday after 8 AM, with last week’s totals and expected charging needs.")
+        }
+        return Toggle(isOn: Binding(get: { settings.isEnabled(kind) }, set: { enabled in
+            changing = kind
+            Task {
+                defer { changing = nil }
+                await store.saveChargingAlert(kind, enabled: enabled)
+                if enabled, store.chargingHabits?.alerts?.isEnabled(kind) == true,
+                   push.allowed == false, !push.denied, remote.signedIn {
+                    await remote.enableAlerts()
+                }
+            }
+        })) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(copy.0).sparcFont(15, weight: .semibold)
+                    if changing == kind { ProgressView().controlSize(.small) }
+                }
+                detail(copy.1)
+            }
+        }
+        .disabled(changing != nil || store.busy || !settings.linked || !store.isControllerConnected)
+        .tint(SPARCTheme.spark)
+        .accessibilityIdentifier("insights.\(kind.rawValue)")
+    }
+}
+
+struct ChargingAdviceCard: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        if store.supportsChargingInsights, store.controllerClockOffset == nil, store.chargingQuestion == nil,
+           store.today == nil, let reading = store.profileTeslaReading,
+           ["paused", "unplugged"].contains(reading.state), reading.atHome != false,
+           reading.asleep != true, reading.stale != true,
+           let data = store.chargingHabits?.insights, let estimate = data.learned,
+           let tip = data.currentAdvice(at: store.currentDate(), battery: Int(reading.batteryPercent)) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(tip.canSkip ? "You could skip tonight" : "Keep tonight’s charge", systemImage: "bolt.circle")
+                    .sparcFont(17, weight: .bold).foregroundStyle(SPARCTheme.spark)
+                Text("Tonight’s lowest forecast is \(SPARCFormat.decimal(tip.lowCents))¢/kWh. The recent median low is \(SPARCFormat.decimal(tip.usualCents))¢.")
+                Text("Battery \(tip.batteryPercent)% · Tomorrow’s estimated use \(estimate.tomorrowPercent)%")
+                    .sparcFont(14, weight: .semibold)
+                Text(tip.canSkip
+                     ? "A typical day leaves room for a \(tip.reservePercent)% reserve. Keep your plan for longer drives or if you need your full target."
+                     : "Allowing for a longer drive, you could fall below a \(tip.reservePercent)% reserve.")
+                Text("Your scheduled charge will still run unless you change it.")
+                    .foregroundStyle(SPARCTheme.muted)
+            }
+            .sparcFont(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16).sparcSurface(radius: 22, tinted: true)
+            .accessibilityIdentifier("insights.adviceCard")
+        }
+    }
+}

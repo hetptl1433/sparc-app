@@ -134,6 +134,8 @@ struct ControllerSetupView: View {
             VStack(spacing: 0) {
                 SetupRadar(scanning: stage == .scanning && visibleDevices.isEmpty && !reduceMotion,
                            foundDot: phase == .found)
+                    .scaleEffect(stage == .idle ? 0.55 : 1)
+                    .frame(height: stage == .idle ? 154 : 280)
                 Text(heroTitle).sparcFont(28, weight: .bold).tracking(-0.84)
                     .multilineTextAlignment(.center)
                     .padding(.top, 18)

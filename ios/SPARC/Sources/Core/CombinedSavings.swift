@@ -56,6 +56,8 @@ struct CombinedSavingsReport: Codable, Equatable, Sendable {
         guard schemaVersion==1,kind==expected,["simulation","recorded"].contains(kind),benchmark=="fixed_supply_standard_delivery",
               costScope=="electricity_supply_distribution_estimate",source=="ComEd",deliveryClass=="singleFamilyElectric",
               fixedSupplyCents.isFinite,generatedAt.timeIntervalSince1970.isFinite,nights.count<=15,
+              CampaignUpdate.date(start) != nil, CampaignUpdate.date(end) != nil, start <= end,
+              nights.allSatisfy({ (start...end).contains($0.date) && CampaignUpdate.date($0.date) != nil }),
               Set(nights.map(\.id)).count==nights.count,t.nightCount==nights.count,
               t.pricedNightCount==nights.filter(\.priced).count,t.unpricedNightCount==t.nightCount-t.pricedNightCount
         else { throw ControllerConnectionError.invalidMessage }
@@ -106,6 +108,13 @@ enum SavingsComparison: String, CaseIterable, Identifiable, Sendable {
         case .hourlyAtPlugIn: "Hourly, charging at plug-in"
         }
     }
+    var spokenPlan: String {
+        switch self {
+        case .fixedPlan: "the fixed-price plan"
+        case .hourlyAt6PM: "hourly charging starting at 6 PM"
+        case .hourlyAtPlugIn: "hourly charging starting at plug-in"
+        }
+    }
     var settingsSubtitle: String {
         switch self {
         case .fixedPlan: "Fixed-price plan"
@@ -145,6 +154,21 @@ extension CombinedSavingsReport.Night {
 }
 
 extension CombinedSavingsReport {
+    func inRange(_ range: ClosedRange<String>) -> CombinedSavingsReport {
+        var copy = self
+        copy.nights = nights.filter { range.contains($0.date) }
+        copy.start = max(start, range.lowerBound)
+        copy.end = max(copy.start, min(end, range.upperBound))
+        let priced = copy.totals(.fixedPlan)
+        copy.summary = Totals(energyKWh: priced?.energyKWh, baselineCostUSD: priced?.baselineUSD,
+                              systemCostUSD: priced?.systemUSD, savingsUSD: priced?.savedUSD,
+                              savingsPercent: priced?.savedPercent, hourlySavingsUSD: priced?.parts[0],
+                              deliverySavingsUSD: priced?.parts[1], schedulingSavingsUSD: priced?.parts[2],
+                              nightCount: copy.nights.count, pricedNightCount: priced?.nightCount ?? 0,
+                              unpricedNightCount: copy.nights.count - (priced?.nightCount ?? 0))
+        return copy
+    }
+
     struct Comparison: Equatable, Sendable {
         var baselineUSD: Double
         var systemUSD: Double

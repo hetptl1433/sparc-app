@@ -188,6 +188,100 @@ enum TeslaAction: String, Sendable {
     case wake = "tesla_wake", setHome = "tesla_set_home", clearHome = "tesla_clear_home"
 }
 
+struct TeslaScheduleReview: Decodable, Sendable {
+    struct Schedule: Decodable, Identifiable, Sendable {
+        let id: String
+        let confirmation: String
+        let startMinutes, endMinutes, days: Int?
+        let backupStartMinutes: Int?
+        let enabled, oneTime: Bool
+        let place: String
+
+        var dayLabel: String {
+            if oneTime { return "Once" }
+            guard let days else { return "Days unknown" }
+            if days == 127 { return "Every day" }
+            let labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            return labels.indices.filter { days & (1 << $0) != 0 }.map { labels[$0] }.joined(separator: ", ")
+        }
+    }
+
+    let vehicleId: String
+    let schedules: [Schedule]
+
+    func validate(for vehicle: String) throws {
+        guard vehicleId == vehicle, !vehicle.isEmpty,
+              Set(schedules.map(\.id)).count == schedules.count,
+              Set(schedules.map(\.confirmation)).count == schedules.count,
+              schedules.allSatisfy({ item in
+                  let times = [item.startMinutes, item.endMinutes].compactMap { $0 }
+                  if let start = item.backupStartMinutes {
+                      guard item.enabled, !item.oneTime, item.place == "home", item.days == 127,
+                            let old = item.startMinutes, let end = item.endMinutes, old < end,
+                            start >= 0, start < end else { return false }
+                  }
+                  return !times.isEmpty && times.allSatisfy { (0..<1440).contains($0) }
+                      && !item.id.isEmpty && !item.confirmation.isEmpty
+                      && ["home", "away", "unknown"].contains(item.place)
+                      && (item.days.map { (1...127).contains($0) } ?? true)
+              }) else { throw ControllerConnectionError.invalidMessage }
+    }
+}
+
+struct TeslaChargeBackup: Codable, Equatable, Sendable {
+    let id: String
+    let startMinutes: Int
+    let paused: Bool
+}
+
+enum TeslaBackupChange: Sendable {
+    case link(TeslaScheduleReview.Schedule)
+    case unlink(String)
+
+    var operation: String {
+        switch self {
+        case .link: return "tesla_link_backup"
+        case .unlink: return "tesla_unlink_backup"
+        }
+    }
+
+    func body(vehicle: String) throws -> [String: WireValue] {
+        switch self {
+        case .link(let item):
+            guard let start = item.backupStartMinutes else { throw ControllerConnectionError.invalidMessage }
+            return ["vehicleId": .string(vehicle), "confirmation": .string(item.confirmation), "startMinutes": .number(Double(start))]
+        case .unlink(let id):
+            return ["vehicleId": .string(vehicle), "scheduleId": .string(id)]
+        }
+    }
+
+    func validate(_ receipt: TeslaBackupReceipt, vehicle: String) throws {
+        guard receipt.vehicleId == vehicle else { throw ControllerConnectionError.invalidMessage }
+        switch self {
+        case .link(let item):
+            guard receipt.linked, receipt.scheduleId == item.id, receipt.startMinutes != nil,
+                  receipt.startMinutes == item.backupStartMinutes, receipt.endMinutes == item.endMinutes
+            else { throw ControllerConnectionError.invalidMessage }
+        case .unlink(let id):
+            guard !receipt.linked, receipt.scheduleId == id else { throw ControllerConnectionError.invalidMessage }
+        }
+    }
+}
+
+struct TeslaBackupReceipt: Decodable, Sendable {
+    let vehicleId, scheduleId: String
+    let linked: Bool
+    let startMinutes, endMinutes: Int?
+}
+
+struct TeslaScheduleRemoval: Decodable, Sendable {
+    let vehicleId, removedId: String
+
+    func validate(vehicle: String, schedule: String) throws {
+        guard vehicleId == vehicle, removedId == schedule else { throw ControllerConnectionError.invalidMessage }
+    }
+}
+
 struct TeslaCommandReceipt: Decodable, Sendable {
     var accepted: Bool
     var command: String
@@ -304,6 +398,7 @@ struct ControllerConnections: Codable, Equatable, Sendable {
         /// For the selected car. Older Pis leave these out.
         var permissions: Permissions? = nil
         var homeSet: Bool? = nil
+        var chargeBackup: TeslaChargeBackup? = nil
         /// Older Pis leave it out.
         var home: Home? = nil
     }
@@ -430,6 +525,95 @@ struct ScheduleGoal: Equatable, Sendable {
     var isOverride: Bool
 }
 
+struct ControllerChargeForecast: Decodable, Sendable {
+    struct Hour: Decodable, Identifiable, Sendable {
+        var start: Date
+        var priceCents: Double?
+        var id: Date { start }
+        var end: Date { start.addingTimeInterval(3600) }
+    }
+
+    struct Interval: Decodable, Identifiable, Sendable {
+        var start: Date
+        var end: Date
+        var id: Date { start }
+    }
+
+    struct Comparison: Decodable, Sendable {
+        var energyKWh: Double
+        var deadline: Date
+        var plannedCostUSD: Double?
+        var fixedPriceCostUSD: Double?
+        var fixedStartCostUSD: Double?
+        var fixedStartStatus: String
+        var fixedStartAt: Date?
+    }
+
+    var generatedAt: Date
+    var dayEnd: Date
+    var includesDelivery: Bool
+    var hours: [Hour]
+    var planUpdatedAt: Date?
+    var reason: String?
+    var manualState: String?
+    var plannedCostUSD: Double?
+    var intervals: [Interval]
+    var comparison: Comparison?
+    var lastDecision: Decision? = nil
+    var measuredPower: Measurement? = nil
+
+    struct Measurement: Decodable, Sendable {
+        var at: Date
+        var powerKW: Double
+    }
+
+    struct Decision: Decodable, Sendable {
+        var at: Date
+        var code: String
+
+        var explanation: String? {
+            switch code {
+            case "start_while_awake":
+                return "SPARC started charging while the car was awake because it lacked permission to wake it for cheaper hours."
+            case "kept_charging":
+                return "SPARC kept charging because it lacked permission to wake the car later."
+            case "unusual_time":
+                return "The car started charging outside your usual plug-in time, so SPARC let it continue."
+            case "charge_start": return "SPARC sent a start command."
+            case "charge_stop": return "SPARC sent a stop command."
+            case "charge_start_failed": return "SPARC could not start charging."
+            case "charge_stop_failed": return "SPARC could not stop charging."
+            case "car_limit": return "The Tesla reached its own charge limit before the SPARC target."
+            case "away": return "The car was away from home, so SPARC left charging to the car."
+            case "no_answer": return "No one answered the charging prompt, so SPARC followed the price plan."
+            default: return nil
+            }
+        }
+    }
+
+    func validate() throws {
+        if let lastDecision, lastDecision.at > generatedAt { throw SnapshotError.invalid }
+        if let power = measuredPower {
+            guard (0...900).contains(generatedAt.timeIntervalSince(power.at)),
+                  power.powerKW > 0, power.powerKW <= 250 else { throw SnapshotError.invalid }
+        }
+        guard (1...25).contains(hours.count), let first = hours.first, let last = hours.last,
+              first.start <= generatedAt, generatedAt < first.end, last.end == dayEnd,
+              plannedCostUSD?.isFinite != false,
+              hours.allSatisfy({ $0.priceCents?.isFinite != false }),
+              zip(hours, hours.dropFirst()).allSatisfy({ $0.0.end == $0.1.start }),
+              intervals.allSatisfy({ generatedAt <= $0.start && $0.start < $0.end && $0.end <= dayEnd }),
+              zip(intervals, intervals.dropFirst()).allSatisfy({ $0.0.end < $0.1.start }) else {
+            throw SnapshotError.invalid
+        }
+        if let comparison {
+            guard comparison.energyKWh.isFinite, comparison.energyKWh > 0, comparison.deadline > generatedAt,
+                  [comparison.plannedCostUSD, comparison.fixedPriceCostUSD, comparison.fixedStartCostUSD]
+                    .compactMap({ $0 }).allSatisfy(\.isFinite) else { throw SnapshotError.invalid }
+        }
+    }
+}
+
 struct ChargeSnapshot: Codable, Equatable, Sendable {
     var state: ChargeState
     var batteryPercent: Int
@@ -469,8 +653,20 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
     var savingsAvailable: Bool? = nil
     var scheduleAvailable: Bool? = nil
     var targetAvailable: Bool? = nil
+    // On a Tesla routine targetPercent is the lower of the requested goal and the reported limit.
+    // Older controllers, manual-only Teslas and the virtual car omit these details.
+    var requestedTargetPercent: Int? = nil
+    var teslaLimitPercent: Int? = nil
+    var planningPowerKW: Double? = nil
+    var planningPowerSource: String? = nil
+    var wakeAllowed: Bool? = nil
+    var planningAmps: Double? = nil
+    var planningVoltage: Double? = nil
     /// The Pi's question about the Tesla's latest plug-in (wait for cheaper hours, or charge now), while it is open.
     var chargingQuestion: ChargingQuestion? = nil
+    /// The Pi's one-line note about why the Tesla routine can't do what it planned (the car's own limit is lower,
+    /// it may not wake the car, the car is away, a command failed). Left out when all is well, and by older Pis.
+    var routineIssue: String? = nil
 
     /// A current Pi runs the nightly schedule on the Tesla exactly as on the virtual car; an older one leaves
     /// the Tesla to the owner's taps (manualOnly).
@@ -504,6 +700,15 @@ struct ChargeSnapshot: Codable, Equatable, Sendable {
     func validate() throws {
         try control?.validate()
         try chargingQuestion?.validate()
+        if let requested = requestedTargetPercent {
+            guard (50...100).contains(requested), targetPercent == min(requested, teslaLimitPercent ?? requested)
+                else { throw SnapshotError.invalid }
+        }
+        if let limit = teslaLimitPercent, !(50...100).contains(limit) { throw SnapshotError.invalid }
+        for (number, maximum) in [(planningPowerKW, 250.0), (planningAmps, 100.0), (planningVoltage, 500.0)] {
+            if let value = number, !value.isFinite || value <= 0 || value > maximum { throw SnapshotError.invalid }
+        }
+        guard (routineIssue?.utf8.count ?? 0) <= 1000 else { throw SnapshotError.invalid }
         guard nextChargeAt?.timeIntervalSince1970.isFinite != false else { throw SnapshotError.invalid }
         guard (0...100).contains(batteryPercent), (50...100).contains(targetPercent),
               !vehicleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

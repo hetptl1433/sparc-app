@@ -138,3 +138,180 @@ extension AppStore {
         throw SPARCVoiceError(activeConnectionMode == .tesla ? TeslaMessage.friendly(message) : message)
     }
 }
+
+// MARK: - Savings and the weekly routine
+
+/// The span Siri adds savings up over.
+enum VoiceSavingsPeriod: Sendable {
+    case lastNight, week, month
+}
+
+@MainActor
+extension AppStore {
+    /// What SPARC saved, from the same nights the Savings page shows. Works with the box out of reach: the
+    /// iPhone keeps the nights and their prices.
+    func savingsByVoice(_ period: VoiceSavingsPeriod) async -> String {
+        let basis = UserDefaults.standard.string(forKey: SavingsComparison.storageKey).flatMap(SavingsComparison.init(rawValue:)) ?? .fixedPlan
+        let window: SavingsWindow = period == .month ? .month : .week
+        let range = window.bounds(now: currentDate())
+        if !isDemo, profileConnectionMode == .tesla {
+            if isControllerConnected { await loadSavingsHistory(through: range.lowerBound) }
+            if basis.isHourly { await loadNightPrices(Array(chargingNights.prefix(10))) }
+            let reply = Self.savingsSentence(completeSavingsPages, prices: nightPrices, period: period, now: currentDate(), basis: basis)
+            return (teslaHistoryIsStale || selectedTeslaHistory?.needsEarlier(through: range.lowerBound) == true ? "From saved nights only. " : "") + reply
+        }
+        if isControllerConnected, combinedSavings == nil || combinedSavingsIsStale { await refreshCombinedSavings() }
+        guard let report = combinedSavings else { return "No savings yet." }
+        if period == .lastNight {
+            guard let amount = report.nights.max(by: { $0.date < $1.date })?.saved(basis) else { return "No savings yet." }
+            return "The last virtual charge \(Self.savedPhrase(amount, basis: basis))."
+        }
+        guard let totals = report.inRange(range).totals(basis) else { return "No savings yet." }
+        return "The virtual car \(Self.savedPhrase(totals.savedUSD, basis: basis)) over \(totals.nightCount) priced nights."
+    }
+
+    nonisolated static func savingsSentence(_ nights: [ChargingNight], prices: [Date: Double], period: VoiceSavingsPeriod,
+                                            now: Date, basis: SavingsComparison = .fixedPlan) -> String {
+        let finished = nights.filter { !$0.isCharging }
+        switch period {
+        case .lastNight:
+            guard let night = finished.first else {
+                return nights.isEmpty ? "No charging nights yet." : "Tonight's charge is still going."
+            }
+            let when = night.end > now.addingTimeInterval(-30 * 3600) ? "Last night" : "On \(weekday(night.start))"
+            var sentence = "\(when) SPARC charged \(spokenKWh(night.energyKWh))"
+            if let cost = night.costUSD { sentence += " for \(SPARCFormat.money(cost))" }
+            guard let comparison = night.comparison(prices: prices, basis: basis) else { return sentence + ". Savings aren't known for that night." }
+            return sentence + " and \(savedPhrase(comparison.savedUSD, basis: basis))."
+        case .week, .month:
+            let range = (period == .week ? SavingsWindow.week : .month).bounds(now: now)
+            let span = period == .week ? "in the last 7 days" : "in the last 30 days"
+            let recent = finished.filter { range.contains($0.night) }
+            guard !recent.isEmpty else { return "No charging nights \(span)." }
+            let totals = ChargingNightTotals(recent, prices: prices, basis: basis)
+            let count = recent.count == 1 ? "1 night" : "\(recent.count) nights"
+            guard let saved = totals.savedUSD else {
+                return "SPARC charged \(count) \(span). Savings aren't known yet."
+            }
+            let cost = totals.costUSD.map { ", paying \(SPARCFormat.money($0))" } ?? ""
+            let compared = totals.savedNights == recent.count ? count : "\(totals.savedNights) of \(count)"
+            return "SPARC \(savedPhrase(saved, basis: basis)) \(span), over \(compared)\(cost)."
+        }
+    }
+
+    nonisolated static func savedPhrase(_ value: Double, basis: SavingsComparison = .fixedPlan) -> String {
+        let amount = value < 0 ? "cost \(SPARCFormat.money(-value)) more" : "saved \(SPARCFormat.money(value))"
+        return amount + " compared with " + basis.spokenPlan
+    }
+
+    nonisolated private static func weekday(_ date: Date) -> String {
+        var format = Date.FormatStyle().weekday(.wide)
+        format.timeZone = SPARCFormat.zone
+        return date.formatted(format)
+    }
+
+    nonisolated private static func spokenKWh(_ value: Double?) -> String {
+        value.map { "\(SPARCFormat.decimal($0)) kilowatt-hours" } ?? "your car"
+    }
+
+    /// The routine in one or two sentences.
+    func scheduleByVoice() -> String {
+        if !isDemo, teslaChargesManually { return "SPARC doesn't run a schedule on your Tesla yet." }
+        if !isDemo, sleepCalendarStatus?.enabled == true {
+            return sleepCalendarStatus?.nextWake.map { "Your sleep calendar sets your departure. Next wake-up: \(SPARCFormat.time($0))." }
+                ?? "Your sleep calendar sets your departure."
+        }
+        var lines: [String] = []
+        if let campaign = activeCampaign {
+            lines.append("Your \(campaign.nights)-night plan is on: \(campaign.targetBatteryPercent)% by \(Self.clock(campaign.departureMinutes)).")
+        }
+        lines.append(Self.routineSentence(weekly))
+        return lines.joined(separator: " ")
+    }
+
+    nonisolated static func routineSentence(_ weekly: WeeklySchedule) -> String {
+        guard weekly.enabled, !weekly.days.isEmpty else { return "Your weekly routine is off." }
+        let start = "\(dayNames(weekly.days)): \(weekly.targetPercent)% by \(clock(weekly.departureMinutes))"
+        guard weekly.offersWeekendTimes, let weekend = weekly.weekend, weekend.departureMinutes != weekly.departureMinutes else {
+            return start + "."
+        }
+        return start + " on weekdays and \(clock(weekend.departureMinutes)) on weekends."
+    }
+
+    /// Changes the weekly routine: when you leave (weekday mornings, or weekend mornings) and how full.
+    func changeScheduleByVoice(time: Date?, percent: Int?, weekends: Bool, calendar: Calendar = .current) async throws -> String {
+        try routineVoiceCheck(changingTime: time != nil)
+        var next = weekly
+        if let percent {
+            guard (50...100).contains(percent) else { throw SPARCVoiceError("Choose a battery level from 50% to 100%.") }
+            next.targetPercent = percent
+        }
+        if let time {
+            let parts = calendar.dateComponents([.hour, .minute], from: time)
+            let minutes = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+            if weekends {
+                guard next.offersWeekendTimes else {
+                    throw SPARCVoiceError("Your routine has no separate weekend mornings. Change your days in SPARC first.")
+                }
+                let plugIn = next.weekend?.plugInMinutes ?? next.plugInMinutes ?? WeeklySchedule.defaultPlugInMinutes
+                next.weekend = .init(plugInMinutes: plugIn, departureMinutes: minutes)
+            } else {
+                next.departureMinutes = minutes
+            }
+        }
+        next.enabled = true
+        if next.days.isEmpty { next.days = WeeklySchedule.weekdayMornings }
+        next = next.readyToSave(plugInFallback: chargingHabits?.plugInMinutes ?? WeeklySchedule.defaultPlugInMinutes)
+        try await saveRoutineByVoice(next)
+        let note = activeCampaign == nil ? "" : " Your \(activeCampaign?.nights ?? 0)-night plan still comes first."
+        return "Done. " + Self.routineSentence(weekly) + note
+    }
+
+    /// Turns the weekly routine on or off. Off: SPARC leaves the car alone unless you start charging.
+    func setScheduleByVoice(on: Bool) async throws -> String {
+        try routineVoiceCheck(changingTime: false)
+        guard weekly.enabled != on || (on && weekly.days.isEmpty) else {
+            return on ? "Your weekly routine is already on. " + Self.routineSentence(weekly) : "Your weekly routine is already off."
+        }
+        var next = weekly
+        next.enabled = on
+        if on, next.days.isEmpty { next.days = WeeklySchedule.weekdayMornings }
+        if on { next = next.readyToSave(plugInFallback: chargingHabits?.plugInMinutes ?? WeeklySchedule.defaultPlugInMinutes) }
+        try await saveRoutineByVoice(next)
+        return on ? "Your weekly routine is on. " + Self.routineSentence(weekly)
+                  : "Your weekly routine is off. SPARC won't charge on a schedule until you turn it back on."
+    }
+
+    private func routineVoiceCheck(changingTime: Bool) throws {
+        if !isDemo, teslaChargesManually {
+            throw SPARCVoiceError("SPARC doesn't run a schedule on your Tesla yet. Update your SPARC box, then try again.")
+        }
+        if changingTime, !isDemo, sleepCalendarStatus?.enabled == true {
+            throw SPARCVoiceError("Your sleep calendar sets your departure. Change the sleep event in Calendar instead.")
+        }
+    }
+
+    private func saveRoutineByVoice(_ next: WeeklySchedule) async throws {
+        guard next != weekly else { return }
+        try await voiceResult { await self.saveWeekly(next) }
+        guard weekly == next else { throw SPARCVoiceError("SPARC couldn't save your routine. Try again in the app.") }
+    }
+
+    nonisolated static func clock(_ minutes: Int) -> String {
+        let hour = minutes / 60, minute = minutes % 60
+        let shown = hour % 12 == 0 ? 12 : hour % 12
+        return (minute == 0 ? "\(shown)" : String(format: "%d:%02d", shown, minute)) + (hour < 12 ? " AM" : " PM")
+    }
+
+    nonisolated static func dayNames(_ days: Set<Int>) -> String {
+        switch days {
+        case WeeklySchedule.weekdayMornings: return "Weekdays"
+        case WeeklySchedule.weekendMornings: return "Weekends"
+        case Set(1...7): return "Every day"
+        default:
+            let names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+            let list = days.sorted().compactMap { names.indices.contains($0 - 1) ? names[$0 - 1] : nil }
+            return list.count <= 1 ? (list.first ?? "No days") : list.dropLast().joined(separator: ", ") + " and " + list.last!
+        }
+    }
+}

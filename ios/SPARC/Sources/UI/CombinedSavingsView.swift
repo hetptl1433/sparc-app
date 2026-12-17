@@ -5,11 +5,22 @@ import Charts
 struct CombinedSavingsContent: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage(SavingsComparison.storageKey) private var comparison: SavingsComparison = .fixedPlan
+    @Binding var selection: SavingsSelection
     @State private var loading = true
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 14) {
             if let report = store.combinedSavings, !report.nights.isEmpty {
-                SavingsHero(report: report, comparison: comparison)
+                let now = store.currentDate()
+                let filtered = report.inRange(selection.bounds(now))
+                SavingsDates(selection: $selection, now: now, earliest: report.start)
+                Text("Virtual car · Replay available \(savingsRange(report))")
+                    .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                if store.combinedSavingsIsStale { Text("Not up to date").foregroundStyle(SPARCTheme.warning) }
+                if filtered.nights.isEmpty {
+                    Text("No replay nights in this range.").foregroundStyle(SPARCTheme.muted)
+                } else {
+                    SavingsHero(report: filtered, comparison: comparison)
+                }
             } else if loading {
                 ProgressView().tint(SPARCTheme.spark).frame(maxWidth: .infinity, minHeight: 180)
             } else {
@@ -30,7 +41,7 @@ private func savingsMoney(_ amount: Double?) -> String { amount.map(SPARCFormat.
 
 extension SPARCFormat {
     /// "67%": the size of a saving or an extra cost, without its sign.
-    static func percent(_ value: Double) -> String { "\(Int(abs(value).rounded()))%" }
+    static func percent(_ value: Double) -> String { abs(value).formatted(.number.precision(.fractionLength(0))) + "%" }
 }
 
 /// "Oct 28 – Nov 11" from the report's Chicago dates.
@@ -48,29 +59,20 @@ private func savingsRange(_ report: CombinedSavingsReport) -> String {
 private struct SavingsHero: View {
     let report: CombinedSavingsReport
     let comparison: SavingsComparison
-    private var saved: Double? { report.totals(comparison)?.savedPercent }
-    private var extraCost: Bool { (saved ?? 0) < 0 }
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(comparison.isHourly ? "\(savingsRange(report)) · vs hourly" : savingsRange(report))
+                Text("vs. " + comparison.baselineTitle)
                     .sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.muted)
                 Spacer()
                 SPARCInfoButton("How it's calculated") { SavingsMath(report: report, comparison: comparison) }
                     .padding(.trailing, -10)
                     .accessibilityIdentifier("savings.info")
             }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(saved.map(SPARCFormat.percent) ?? "—")
-                    .sparcFont(60, weight: .bold).tracking(-1.8).monospacedDigit()
-                    .foregroundStyle(saved == nil ? SPARCTheme.muted : (extraCost ? SPARCTheme.warning : SPARCTheme.spark))
-                    .lineLimit(1).minimumScaleFactor(0.5)
-                    .accessibilityIdentifier("savings.total")
-                if saved != nil {
-                    Text(extraCost ? "more" : "saved").sparcFont(19, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-                }
-            }
-            .accessibilityElement(children: .combine)
+            let totals = report.totals(comparison)
+            SavingsAmount(saved: totals?.savedUSD, percent: totals?.savedPercent)
+            Text("\(totals?.nightCount ?? 0) of \(report.nights.count) nights compared · Supply and delivery")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted).padding(.top, 8)
             NightBars(nights: report.nights, comparison: comparison).padding(.top, 18)
         }
         .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)

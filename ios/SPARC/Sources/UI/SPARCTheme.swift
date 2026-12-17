@@ -227,6 +227,7 @@ extension AppStore {
         return profileConnectionMode == .virtual ? isVirtualCarActive : hasLiveTelemetry || isVirtualCarActive
     }
     var displayedTarget: String {
+        if let plan = activeTeslaPlan { return "\(plan.targetPercent)%" }
         if !isDemo, campaign != nil, let goal = effectiveGoal { return "\(goal.targetPercent)%" }
         if showsTelemetry { return "\(snapshot.targetPercent)%" }
         if let goal = effectiveGoal { return "\(goal.targetPercent)%" }

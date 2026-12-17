@@ -161,7 +161,8 @@ final class SPARCFlowTests: XCTestCase {
     }
 
     private func openSchedule() {
-        let schedule = app.buttons["home.schedule"]
+        tapTab("plan")
+        let schedule = app.buttons["plan.schedule"]
         reveal(schedule)
         schedule.tap()
         waitForPage("Current schedule.")
@@ -206,7 +207,7 @@ final class SPARCFlowTests: XCTestCase {
         XCTAssertTrue(selector.exists)
         XCTAssertTrue(selector.isHittable, "The car selector must remain visible")
         XCTAssertTrue(selector.label.hasPrefix("Car profile: Virtual"), "The selector must identify the simulated provider")
-        XCTAssertTrue(app.staticTexts["Waiting for a better time"].exists)
+        XCTAssertEqual(app.staticTexts["home.chargeStatus"].label, "Waiting")
         assertNoDemoWording()
         for tab in ["charge", "plan", "insights", "home"] {
             tapTab(tab)
@@ -245,7 +246,7 @@ final class SPARCFlowTests: XCTestCase {
                 XCTAssertEqual(app.buttons.matching(identifier: "home.manage").count, 1)
                 XCTAssertFalse(app.buttons["home.chargeNow"].exists)
                 XCTAssertFalse(app.buttons["home.chargeDetails"].exists)
-                waitForLabel(app.staticTexts["home.chargeStatus"], "Charging now")
+                waitForLabel(app.staticTexts["home.chargeStatus"], "Charging")
             case "offline":
                 // SPARC reconnects by itself; the only button is a plain retry.
                 let button = app.buttons["home.connecting"]
@@ -279,14 +280,20 @@ final class SPARCFlowTests: XCTestCase {
         launch(state: "waiting")
         let homeStatus = app.staticTexts["home.chargeStatus"]
         reveal(homeStatus)
-        XCTAssertEqual(homeStatus.label, "Waiting for a better time")
-        XCTAssertTrue(app.staticTexts["home.chargeStatusDetail"].exists)
+        XCTAssertEqual(homeStatus.label, "Waiting")
+        XCTAssertFalse((homeStatus.value as? String ?? "").isEmpty, "VoiceOver still hears the full status")
         tapTab("charge")
         let chargeStatus = app.staticTexts["charge.status"]
-        reveal(chargeStatus)
-        XCTAssertEqual(chargeStatus.label, "Waiting for a better time")
-        XCTAssertTrue(app.staticTexts["charge.statusDetail"].exists)
+        // A status label is readable but has no tap action. Scroll to the actual control,
+        // then verify that the status and detail above it are inside the same visible area.
         reveal(app.buttons["charge.start"])
+        XCTAssertEqual(chargeStatus.label, "Waiting for a better time")
+        let detail = app.staticTexts["charge.statusDetail"]
+        XCTAssertTrue(detail.exists)
+        guard let page = visiblePage() else { return XCTFail("Missing charge page") }
+        let viewport = visibleContentFrame(of: page)
+        XCTAssertTrue(viewport.contains(chargeStatus.frame))
+        XCTAssertTrue(viewport.contains(detail.frame))
         XCTAssertFalse(app.buttons["charge.pause"].exists)
         XCTAssertFalse(app.buttons["charge.end"].exists)
     }
@@ -316,12 +323,12 @@ final class SPARCFlowTests: XCTestCase {
         app.buttons["rates.done"].tap()
         waitForDismissal(app.buttons["rates.done"])
 
-        tapTab("home")
-        let viewPlan = app.buttons["home.viewPlan"]
-        reveal(viewPlan)
-        viewPlan.tap()
-        waitForSelected(app.buttons["tab.plan"])
+        // Tonight's plan lives on the Plan tab, above the routine.
+        tapTab("plan")
         waitForPage("Your charging rhythm.")
+        XCTAssertTrue(app.descendants(matching: .any)["plan.tonight"].firstMatch.waitForExistence(timeout: 5))
+        // Demo has only tonight. The strip appears when there are actual past nights.
+        XCTAssertTrue(app.buttons["plan.schedule"].exists)
     }
 
     func testTodayEditDoesNotChangeWeeklyRoutineAndCancelDiscardsDraft() throws {
@@ -368,6 +375,22 @@ final class SPARCFlowTests: XCTestCase {
         waitForDismissal(app.navigationBars.buttons["Back"])
         openWeeklyEditor()
         XCTAssertEqual(app.staticTexts["schedule.targetValue"].label, savedTarget)
+    }
+
+    func testPlanForecastShowsChargingWindowsAndSavings() {
+        launch(extra: ["--history-interface-test"])
+        tapTab("plan")
+        let forecast = app.buttons["plan.forecast"]
+        XCTAssertTrue(forecast.waitForExistence(timeout: 5))
+        forecast.tap()
+        XCTAssertTrue(app.staticTexts["SPARC charging plan"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Estimated cost through midnight"].exists)
+        screenshot("charging-forecast")
+        app.swipeUp()
+        XCTAssertTrue(app.staticTexts["Estimated savings for the remaining plan"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Fixed-price plan"].exists)
+        XCTAssertTrue(app.staticTexts["Fixed start at 10:00 PM"].exists)
+        screenshot("charging-savings")
     }
 
     func testPlanTabWeeklyRoutineSavesAndUnsavedEditsAreDropped() {
@@ -449,7 +472,7 @@ final class SPARCFlowTests: XCTestCase {
         screenshot("home-charge-now-sheet")
         confirm.tap()
         waitForDismissal(confirm)
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging now")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging")
         tapTab("charge")
         waitForPage("Your charge.")
         let pause = app.buttons["charge.pause"]
@@ -471,7 +494,7 @@ final class SPARCFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["home.chargeNow.confirm"].exists)
         wait.tap()
         waitForDismissal(wait)
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Waiting for a better time")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Waiting")
     }
 
     func testHomeControlsPauseResumeAndOpenTheChargeTab() {
@@ -486,7 +509,7 @@ final class SPARCFlowTests: XCTestCase {
         reveal(resume)
         resume.tap()
         XCTAssertTrue(pause.waitForExistence(timeout: 5), "Resuming swaps Resume back for Pause")
-        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging now")
+        waitForLabel(app.staticTexts["home.chargeStatus"], "Charging")
         let manage = app.buttons["home.manage"]
         reveal(manage)
         manage.tap()

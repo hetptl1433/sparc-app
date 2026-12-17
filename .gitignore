@@ -31,3 +31,5 @@ xcuserdata/
 
 # Per-device controller credentials and Wi-Fi secrets
 controller-state/
+
+ios/RemoteAccess.local.xcconfig

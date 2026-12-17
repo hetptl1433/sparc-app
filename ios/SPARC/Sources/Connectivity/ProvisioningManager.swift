@@ -621,6 +621,30 @@ final class ControllerExchangeGate {
         holdSavedLink()
     }
 
+    /// Remembers (or forgets) a box's id on the SPARC relay, so the app can reach it from anywhere.
+    func setRemoteBoxID(_ id: String?, deviceID: String) {
+        do {
+            if var current = savedController, current.deviceID == deviceID {
+                guard current.remoteBoxID != id else { return }
+                current.remoteBoxID = id
+                try vault.save(current)
+                savedController = current
+            } else if let index = otherControllers.firstIndex(where: { $0.deviceID == deviceID }) {
+                var others = otherControllers
+                guard others[index].remoteBoxID != id else { return }
+                others[index].remoteBoxID = id
+                try vault.saveOthers(others)
+                otherControllers = others
+            }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    /// After the account is deleted no box is reachable remotely.
+    func forgetRemoteBoxes() {
+        if let current = savedController, current.remoteBoxID != nil { setRemoteBoxID(nil, deviceID: current.deviceID) }
+        for other in otherControllers where other.remoteBoxID != nil { setRemoteBoxID(nil, deviceID: other.deviceID) }
+    }
+
     /// Removes a kept controller from this iPhone. The controller in use is never touched here.
     func removeOtherController(_ controller: PairedController) {
         let others = otherControllers.filter { $0.deviceID != controller.deviceID }
@@ -662,7 +686,7 @@ final class ControllerExchangeGate {
         // they can need more than 15 seconds, and a timeout there must not look like a lost controller.
         let timeout: UInt64 = (operation.hasPrefix("tesla_") || operation == "activate_connection") ? 45
             : (["get_savings", "get_history", "get_rates"].contains(operation) ? 40
-            : (["check_smart_plug", "set_smart_plug_power", "find_smart_plugs"].contains(operation) ? 30 : 15))
+            : (["check_smart_plug", "set_smart_plug_power", "find_smart_plugs", "software_update_check"].contains(operation) ? 30 : 15))
         return try await routedExchange(controller: controller, operation: operation, body: body, timeout: timeout)
     }
 

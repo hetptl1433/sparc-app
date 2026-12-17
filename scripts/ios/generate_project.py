@@ -78,11 +78,15 @@ def render() -> tuple[str, str]:
         products.append(add("product:" + target, "PBXFileReference", f"explicitFileType = {filetype}; includeInIndex = 0; path = {quote(target + '.' + ext)}; sourceTree = BUILT_PRODUCTS_DIR;"))
 
     products_group = add("group:products", "PBXGroup", f"children = {objlist(products)}; name = Products; sourceTree = \"<group>\";")
+    remote_config = add("remote-config", "PBXFileReference",
+                        'lastKnownFileType = text.xcconfig; path = "RemoteAccess.xcconfig"; sourceTree = "<group>";')
+    source_groups.append(remote_config)
     main_group = add("group:main", "PBXGroup", f"children = {objlist(source_groups + [products_group])}; sourceTree = \"<group>\";")
 
     def configuration(key: str, name: str, settings: dict[str, object]) -> str:
         body = " ".join(f"{setting} = {quote(value)};" for setting, value in sorted(settings.items()))
-        return add(key + ":" + name, "XCBuildConfiguration", f"buildSettings = {{ {body} }}; name = {name};")
+        base = f"baseConfigurationReference = {remote_config}; " if key == "config:SPARC" else ""
+        return add(key + ":" + name, "XCBuildConfiguration", f"{base}buildSettings = {{ {body} }}; name = {name};")
 
     def configlist(key: str, ids: list[str]) -> str:
         return add(key, "XCConfigurationList", f"buildConfigurations = {objlist(ids)}; defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;")
@@ -102,8 +106,8 @@ def render() -> tuple[str, str]:
     ])
     for index, target in enumerate(source_sets):
         settings: dict[str, object] = {
-            "CODE_SIGN_STYLE": "Automatic", "CURRENT_PROJECT_VERSION": "24",
-            "MARKETING_VERSION": "0.3.0", "PRODUCT_NAME": "$(TARGET_NAME)",
+            "CODE_SIGN_STYLE": "Automatic", "CURRENT_PROJECT_VERSION": "30",
+            "MARKETING_VERSION": "0.3.5", "PRODUCT_NAME": "$(TARGET_NAME)",
             "PRODUCT_BUNDLE_IDENTIFIER": "com.hetpatel.sparc" + ("" if target == "SPARC" else "." + target),
             "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator", "TARGETED_DEVICE_FAMILY": "1",
             "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/Frameworks",
@@ -111,7 +115,8 @@ def render() -> tuple[str, str]:
         }
         if target == "SPARC":
             settings["DEVELOPMENT_TEAM"] = "VN6463GX9K"
-            settings.update({"INFOPLIST_FILE": "SPARC/Info.plist", "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon", "ENABLE_PREVIEWS": "YES"})
+            settings.update({"INFOPLIST_FILE": "SPARC/Info.plist", "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon", "ENABLE_PREVIEWS": "YES",
+                             "CODE_SIGN_ENTITLEMENTS": "SPARC/SPARC.entitlements"})
         elif target == "SPARCTests":
             settings.update({"BUNDLE_LOADER": "$(TEST_HOST)", "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/SPARC.app/SPARC"})
         else:

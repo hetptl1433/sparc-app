@@ -12,6 +12,8 @@ struct TeslaConnectionSetupView: View {
     @State private var removingAccount: ControllerConnections.Tesla.Account?
     @State private var checkState = CheckState.idle
     @State private var awaitingApproval = false
+    @Environment(\.sparcTabBarTop) private var tabBarTop
+    @State private var pageBottom: CGFloat = 0
     @State private var editingHome = false
 
     private var tesla: ControllerConnections.Tesla? { store.connections?.tesla }
@@ -22,7 +24,8 @@ struct TeslaConnectionSetupView: View {
     private var unavailable: Bool { store.busy || store.connectionsIsStale || store.isDemo || checkState == .checking }
 
     var body: some View {
-        ScrollView { pageContent }
+        ScrollView { pageContent.padding(.bottom, max(0, pageBottom - (tabBarTop ?? pageBottom))) }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { pageBottom = $0 }
         .background(SPARCTheme.background).scrollIndicators(.hidden)
         .navigationTitle("Tesla").navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $editingHome) { HomeAddressSheet() }
@@ -326,8 +329,8 @@ struct TeslaConnectionSetupView: View {
                               off: "Off. SPARC can't tell whether your Tesla is home.")
                     .accessibilityIdentifier("tesla.permission.location")
                 permissionRow(permissions.wake, title: "Waking",
-                              on: "SPARC wakes your Tesla before a command you tap.",
-                              off: "Off. Wake your car in the Tesla app before you tap a command.")
+                              on: "SPARC can wake your Tesla to resume scheduled charging.",
+                              off: "Off. SPARC may charge early because it can’t wake the car later. To allow waking, select Vehicle Commands when signing in.")
                     .accessibilityIdentifier("tesla.permission.wake")
                 if !permissions.location || !permissions.wake {
                     SPARCActionButton(title: store.teslaAuthorizationInProgress ? "Finish signing in to Tesla" : "Allow in Tesla",
@@ -726,7 +729,12 @@ struct TeslaChargingPresentation {
         case .paused:
             return routine == nil ? "Start charging whenever you're ready." : "Charging is paused. Choose Charge now to continue."
         case .complete:
-            if let routine { return "Already at \(routine.targetPercent)%. Your charging target has been reached." }
+            if let routine {
+                if let requested = routine.requestedTargetPercent, requested > routine.targetPercent {
+                    return "Tesla’s limit is \(routine.targetPercent)%. Your saved SPARC goal is \(requested)%."
+                }
+                return "Your \(routine.targetPercent)% charging target has been reached."
+            }
             return targetPercent.map { "Already at its \($0)% limit. No need to charge." } ?? "The Tesla has finished charging."
         case .unplugged: return "Plug it in to start charging."
         case .offline:
@@ -809,6 +817,142 @@ struct TeslaChargeActionButton: View {
             .accessibilityIdentifier("tesla.startCharging")
             .accessibilityHint(store.teslaCommandProblem(.start)?.title ?? "")
         }
+    }
+}
+
+struct TeslaScheduleControl: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        if let vehicle = store.profileTeslaID, store.activeConnectionMode == .tesla,
+           vehicle == store.connections?.tesla.vehicleId, !store.isDemo {
+            TeslaSchedulePanel(vehicle: vehicle).id(store.activeCarProfileID)
+        }
+    }
+}
+
+private struct TeslaSchedulePanel: View {
+    @EnvironmentObject private var store: AppStore
+    let vehicle: String
+    @State private var review: TeslaScheduleReview?
+    @State private var selected: TeslaScheduleReview.Schedule?
+    @State private var linking = false
+    @State private var working = false
+    @State private var message: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Tesla charging schedules", systemImage: "calendar.badge.clock")
+                .sparcFont(16, weight: .semibold)
+            if let backup = store.connections?.tesla.chargeBackup {
+                Text(backup.paused ? "Backup sync paused. Check the timer in Tesla, then review it here."
+                     : "Last verified backup start · \(localTime(backup.startMinutes))")
+                    .sparcFont(15, weight: .semibold)
+                Button("Stop syncing and keep Tesla timer") {
+                    updateBackup(.unlink(backup.id), success: "Sync stopped. Tesla keeps its current schedule.")
+                }
+                .frame(minHeight: 44)
+            }
+            Text("Review while your Tesla is awake. Link a daily Home window to start at SPARC’s Ready by time, before the window ends. Times use Central time at home.")
+                .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+            if let review {
+                ForEach(review.schedules) { item in
+                    Divider()
+                    Text(summary(item)).sparcFont(15, weight: .semibold)
+                    Text(details(item)).sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                    if let start = item.backupStartMinutes, let end = item.endMinutes {
+                        Button("Use as backup · \(localTime(start))–\(localTime(end))") {
+                            linking = true
+                            selected = item
+                        }
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("tesla.linkBackup.\(item.id)")
+                    }
+                    Button("Remove schedule", role: .destructive) { linking = false; selected = item }
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("tesla.removeSchedule.\(item.id)")
+                }
+            }
+            if let message { Text(message).sparcFont(14).fixedSize(horizontal: false, vertical: true) }
+            if working {
+                ProgressView().tint(SPARCTheme.spark)
+            } else {
+                Button(review == nil ? "Review Tesla schedules" : "Refresh schedules") {
+                    working = true
+                    review = nil
+                    message = nil
+                    Task {
+                        defer { working = false }
+                        do {
+                            let result = try await store.reviewTeslaSchedules(vehicle: vehicle)
+                            review = result
+                            if result.schedules.isEmpty { message = "Tesla returned no charging schedules." }
+                        } catch {
+                            message = error.localizedDescription + " You can also manage schedules in the Tesla app."
+                        }
+                    }
+                }
+                .foregroundStyle(SPARCTheme.spark).frame(minHeight: 44)
+                .accessibilityIdentifier("tesla.reviewSchedules")
+            }
+        }
+        .disabled(working || store.busy || !store.canSendTeslaCommands)
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading).sparcSurface(radius: 20)
+        .alert(item: $selected) { item in
+            if linking, let start = item.backupStartMinutes, let end = item.endMinutes {
+                return Alert(title: Text("Link this Home timer?"),
+                      message: Text("Every day, \(localTime(start))–\(localTime(end)). SPARC will update the start when Ready by changes and your Tesla is awake at home. The end stays fixed. Tesla can charge up to its own limit even if SPARC is offline or paused."),
+                      primaryButton: .default(Text("Link timer")) {
+                          updateBackup(.link(item), success: "Verified in Tesla · \(localTime(start))–\(localTime(end))")
+                      }, secondaryButton: .cancel())
+            }
+            return Alert(title: Text("Remove this schedule from \(store.chargingCarName)?"),
+                  message: Text("\(summary(item))\n\(details(item))\n\nThis deletes the timer in Tesla. To restore it, recreate it in the Tesla app. Your charge limit, preconditioning and SPARC plan stay in place."),
+                  primaryButton: .destructive(Text("Remove from Tesla")) {
+                      working = true
+                      review = nil
+                      message = nil
+                      Task {
+                          defer { working = false }
+                          do {
+                              try await store.removeTeslaSchedule(vehicle: vehicle, item: item)
+                              message = "Removed \(summary(item)) from Tesla."
+                          } catch {
+                              message = "Removal not verified. Check the Tesla app before trying again. " + error.localizedDescription
+                          }
+                      }
+                  }, secondaryButton: .cancel())
+        }
+    }
+
+    private func localTime(_ minutes: Int) -> String {
+        SPARCFormat.time(SPARCFormat.clockDate(minutes))
+    }
+
+    private func updateBackup(_ change: TeslaBackupChange, success: String) {
+        working = true
+        review = nil
+        message = nil
+        Task {
+            defer { working = false }
+            do {
+                try await store.setTeslaBackup(vehicle: vehicle, change: change)
+                message = success
+            } catch {
+                message = error.localizedDescription + " Check the Tesla timer before trying again."
+            }
+        }
+    }
+
+    private func summary(_ item: TeslaScheduleReview.Schedule) -> String {
+        let start = item.startMinutes.map { "Start at " + SPARCFormat.time(SPARCFormat.clockDate($0)) }
+        let end = item.endMinutes.map { "End by " + SPARCFormat.time(SPARCFormat.clockDate($0)) }
+        return [start, end].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func details(_ item: TeslaScheduleReview.Schedule) -> String {
+        let location = item.place == "home" ? "Home" : item.place == "away" ? "Away from home" : "Location unknown"
+        return [item.dayLabel, location, item.enabled ? "On" : "Off", "ID \(item.id)"].joined(separator: " · ")
     }
 }
 
@@ -1074,6 +1218,7 @@ private enum ConnectionLook: Equatable { case connected, reconnecting, offline, 
 struct ConnectionView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
+    @EnvironmentObject private var remote: RemoteAccess
     @Environment(\.sparcToast) private var toast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -1139,6 +1284,7 @@ struct ConnectionView: View {
                 } else {
                     links.padding(.top, 28)
                     if look == .offline { offlineActions.padding(.top, 24) }
+                    if !store.isDemo { AccountSettingsRow().padding(.top, 24) }
                     if !store.isDemo, controller != nil { boxesCard.padding(.top, 10) }
                     options.padding(.top, 12)
                 }
@@ -1231,6 +1377,13 @@ struct ConnectionView: View {
         return item.detail
     }
 
+    /// On when the box can be reached from anywhere; off until you sign in and turn it on.
+    private var remoteLink: ConnectionLinkLevel {
+        if store.route == .remote || remote.isOn { return .on }
+        if remote.working { return .pending }
+        return remote.signedIn && remote.needsProfile ? .warn : .off
+    }
+
     private var plugLink: ConnectionLinkLevel {
         guard let plug = store.connections?.smartPlug else { return store.isDemo ? .off : .unknown }
         if plug.verified == true { return .on }
@@ -1238,8 +1391,9 @@ struct ConnectionView: View {
     }
 
     private var links: some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top),
-                            count: typeSize.isAccessibilitySize ? 2 : 4)
+        let showsRemote = RemoteAccess.isAvailable && !store.isDemo
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 4, alignment: .top),
+                            count: typeSize.isAccessibilitySize ? 2 : (showsRemote ? 5 : 4))
         return LazyVGrid(columns: columns, spacing: 18) {
             ConnectionLinkIcon(label: overBluetooth ? "Bluetooth" : "Network", level: boxLink, hint: hint("box")) {
                 if overBluetooth { ConnectionBluetoothMark(size: 22, color: boxLink.tint) }
@@ -1265,6 +1419,15 @@ struct ConnectionView: View {
                 }
             } destination: { SmartPlugSettingsView() }
             .accessibilityIdentifier("connection.link.plug")
+            if showsRemote {
+                NavigationLink { AccountView() } label: {
+                    ConnectionLinkIcon(label: "Remote", level: remoteLink) {
+                        Image(systemName: "globe").font(.system(size: 20, weight: .semibold)).foregroundStyle(remoteLink.tint)
+                    }
+                }
+                .buttonStyle(SPARCPressStyle())
+                .accessibilityIdentifier("connection.link.remote")
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("connection.links")
@@ -1519,10 +1682,10 @@ struct ConnectionLinkIcon<Symbol: View>: View {
                     .fill(level == .on ? SPARCTheme.spark.opacity(0.14) : Color(white: 0.085))
                     .overlay(Circle().stroke(level == .on ? SPARCTheme.spark.opacity(0.35) : SPARCTheme.cardLine, lineWidth: 1))
                     .overlay { symbol }
-                    .frame(width: 60, height: 60)
+                    .frame(width: 54, height: 54)
                 badge.offset(x: 3, y: 3)
             }
-            .frame(width: 66, height: 66)
+            .frame(width: 60, height: 60)
             Text(label).sparcFont(12.5, weight: .semibold)
                 .foregroundStyle(level == .on ? .white : SPARCTheme.muted)
                 .lineLimit(1).minimumScaleFactor(0.8)

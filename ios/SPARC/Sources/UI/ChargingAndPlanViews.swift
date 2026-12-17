@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 // The Charge and Plan tabs, plus the schedule screens reached from Home and Settings.
 // Calm motion: the only animations here are press feedback, short ease-out state changes
@@ -288,12 +289,13 @@ struct ChargingView: View {
                     notice(offlineNotice, symbol: "wifi.slash")
                         .padding(.top, 12)
                 }
-                truck.padding(.top, 6)
+                truck.background(ambientGlow).padding(.top, 6)
                 readings
                 sessionTiles.padding(.top, 10)
                 if tesla != nil {
                     teslaActions.padding(.top, 12)
                     TeslaChargeLimitControl().padding(.top, 12)
+                    TeslaScheduleControl().padding(.top, 12)
                     TeslaCommandFeedback(showsError: onConnection == nil).padding(.top, 8)
                 } else {
                     unpricedNote
@@ -315,7 +317,6 @@ struct ChargingView: View {
                 await store.refreshFromUser()
             }
         }
-        .background(alignment: .topLeading) { ambientGlow }
         .background(SPARCTheme.background)
         .sheet(isPresented: $showConnections) {
             NavigationStack {
@@ -385,7 +386,6 @@ struct ChargingView: View {
                                     SPARCTheme.green.opacity(0)],
                            center: .center, startRadiusFraction: 0, endRadiusFraction: 0.44)
             .frame(width: 510, height: 420)
-            .offset(x: -60, y: 120)
             .animation(SPARCMotion.calm(SPARCMotion.quick, reduceMotion), value: charging)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -760,19 +760,42 @@ private let chargingRhythmTitle = "Your charging rhythm."
 
 struct PlanView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var showsForecast = false
+    /// The night open on the strip: nil for tonight, or a past night's date.
+    @State private var night: String?
     var onTeslaControls: () -> Void = {}
     var onConnection: () -> Void = {}
+    var onSchedule: () -> Void = {}
+
+    /// Past nights SPARC charged the Tesla, newest first.
+    private var nights: [ChargingNight] {
+        store.profileConnectionMode == .tesla ? Array(store.chargingNights.prefix(30)) : []
+    }
 
     var body: some View {
-        if store.teslaChargesManually {
-            teslaPlan
-        } else {
-            VStack(spacing: 0) {
-                if !store.isDemo { ScheduleSourceControl(link: store.sleepCalendar) }
-                if store.sleepCalendarStatus?.enabled == true { AppleCalendarPlanView() }
-                else if store.activeCampaign != nil { CampaignPlanView() }
-                else { PlanContent(initial: store.weekly) }
+        let nights = nights
+        VStack(spacing: 0) {
+            if !nights.isEmpty || !store.isDemo {
+                PlanNightStrip(nights: nights, selected: $night,
+                               onForecast: store.isDemo ? nil : { showsForecast = true })
             }
+            if let night, let index = nights.firstIndex(where: { $0.id == night }) {
+                PastNightPage(night: nights[index])
+            } else if store.teslaChargesManually {
+                teslaPlan
+            } else {
+                Group {
+                    if !store.isDemo { ScheduleSourceControl(link: store.sleepCalendar) }
+                    if store.sleepCalendarStatus?.enabled == true { AppleCalendarPlanView() }
+                    else if store.activeCampaign != nil { CampaignPlanView() }
+                    else { PlanContent(initial: store.weekly) }
+                }
+                .environment(\.tonightPlan, onSchedule)
+            }
+        }
+        .sheet(isPresented: $showsForecast) { ChargeForecastView() }
+        .task(id: store.profileConnectionMode == .tesla) {
+            if store.profileConnectionMode == .tesla, store.selectedTeslaHistory == nil { await store.refreshTeslaHistory() }
         }
     }
 
@@ -793,12 +816,287 @@ struct PlanView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .sparcSurface(radius: 24)
             TeslaChargeLimitControl()
+            TeslaScheduleControl()
             TeslaCommandFeedback(showsError: true)
             Button("Manage cars and accounts", action: onConnection)
                 .foregroundStyle(SPARCTheme.spark)
                 .frame(minHeight: 44)
         }
         .refreshable { await store.refreshTeslaChargingScreen() }
+    }
+}
+
+struct TeslaPlanSummary: View {
+    let plan: ChargeSnapshot
+
+    private var speedLabel: String {
+        switch plan.planningPowerSource {
+        case "measured": return "Measured power"
+        case "charger": return "Charger estimate"
+        case "remembered": return "Last AC estimate"
+        case "default": return "Default estimate"
+        default: return "Planning estimate"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            LabeledContent("Planning to charge to", value: "\(plan.targetPercent)%")
+                .font(.headline)
+            if let requested = plan.requestedTargetPercent {
+                let limit = plan.teslaLimitPercent.map { "\($0)%" } ?? "unavailable"
+                Text("SPARC goal \(requested)% · Tesla limit \(limit)")
+                    .foregroundStyle(.secondary)
+            }
+            if let kw = plan.planningPowerKW, plan.state != .complete {
+                LabeledContent(speedLabel, value: "\(SPARCFormat.decimal(kw, digits: 2)) kW")
+                if let amps = plan.planningAmps, let volts = plan.planningVoltage {
+                    Text("\(SPARCFormat.decimal(amps, digits: 0)) A at \(SPARCFormat.decimal(volts, digits: 0)) V")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if plan.telemetryStale == true || plan.planningPowerSource == "measured" {
+                Text("Tesla reading from \(SPARCFormat.time(plan.updatedAt))").foregroundStyle(.secondary)
+            }
+            if plan.wakeAllowed == false && plan.state != .complete {
+                Label("SPARC may charge early because it can’t wake your Tesla later. To allow waking, open Tesla settings in SPARC and choose Allow in Tesla.", systemImage: "moon.zzz")
+                    .foregroundStyle(.orange)
+            }
+        }
+        .font(.subheadline)
+        .accessibilityIdentifier("tesla.planSummary")
+    }
+}
+
+private struct ChargeForecastView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var forecast: ControllerChargeForecast?
+    @State private var errorMessage: String?
+    @State private var loading = false
+    @State private var editsFixedStart = false
+    @State private var fixedStartDraft = Date()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let forecast {
+                    Section {
+                        Text(forecast.includesDelivery ? "ComEd supply + Time-of-Day delivery" : "ComEd supply")
+                        Text("Chicago time · Updated \(SPARCFormat.time(forecast.generatedAt))")
+                            .foregroundStyle(.secondary)
+                        if !forecast.intervals.isEmpty || forecast.hours.contains(where: { $0.priceCents != nil }) {
+                            priceChart(forecast)
+                        }
+                    } footer: {
+                        Text("Green shows planned charging. Rates are estimates in ¢/kWh. Other bill charges are excluded.")
+                    }
+                    if forecast.lastDecision?.explanation != nil || forecast.measuredPower != nil {
+                        Section("Tesla activity") {
+                            if let decision = forecast.lastDecision, let explanation = decision.explanation {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Last action · \(SPARCFormat.time(decision.at))")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                    Text(explanation)
+                                }
+                            }
+                            if let power = forecast.measuredPower {
+                                LabeledContent("Tesla reading · \(SPARCFormat.time(power.at))",
+                                               value: "\(SPARCFormat.decimal(power.powerKW)) kW")
+                            }
+                        }
+                    }
+                    Section("SPARC charging plan") {
+                        if let plan = store.activeTeslaPlan { TeslaPlanSummary(plan: plan) }
+                        Text(planMessage(forecast))
+                        ForEach(forecast.intervals) { interval in
+                            Label(SPARCFormat.window(interval.start, interval.end), systemImage: "bolt.fill")
+                                .foregroundStyle(SPARCTheme.spark)
+                        }
+                        if let cost = forecast.plannedCostUSD {
+                            LabeledContent("Estimated cost through midnight", value: SPARCFormat.money(cost))
+                        }
+                        if let updated = forecast.planUpdatedAt {
+                            Text("Plan updated \(SPARCFormat.time(updated))").foregroundStyle(.secondary)
+                        }
+                    }
+                    if let comparison = forecast.comparison { comparisonSection(comparison) }
+                    Section("Hourly forecast") {
+                        ForEach(forecast.hours) { hour in
+                            LabeledContent(hourLabel(hour.start), value: hour.priceCents.map {
+                                "\(SPARCFormat.decimal($0, digits: 2)) ¢/kWh"
+                            } ?? "Unavailable")
+                        }
+                    }
+                } else if let errorMessage {
+                    Text(errorMessage)
+                    Button("Try again") { Task { await load() } }
+                } else {
+                    ProgressView("Loading forecast…")
+                }
+            }
+            .navigationTitle("Rest-of-day forecast")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+            .refreshable { await load() }
+            .task {
+                while !Task.isCancelled {
+                    await load()
+                    do { try await Task.sleep(for: .seconds(60)) }
+                    catch { return }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(SPARCTheme.spark)
+    }
+
+    private func comparisonSection(_ comparison: ControllerChargeForecast.Comparison) -> some View {
+        Section {
+            LabeledContent("SPARC estimate", value: comparison.plannedCostUSD.map(SPARCFormat.money) ?? "Unavailable")
+            comparisonRow("Fixed-price plan", cost: comparison.fixedPriceCostUSD, planned: comparison.plannedCostUSD)
+            let start = comparison.fixedStartAt.map { "Fixed start at \(SPARCFormat.time($0))" } ?? "Car’s fixed start"
+            comparisonRow(start, cost: comparison.fixedStartCostUSD, planned: comparison.plannedCostUSD)
+            if comparison.fixedStartStatus == "outside_window" {
+                Text("The fixed start cannot deliver the same energy before departure.")
+                    .foregroundStyle(.secondary)
+            } else if comparison.fixedStartStatus == "missing_prices" {
+                Text("Some prices for the fixed start are unavailable.").foregroundStyle(.secondary)
+            }
+            if editsFixedStart {
+                DatePicker("Car’s start time", selection: $fixedStartDraft, displayedComponents: .hourAndMinute)
+                    .environment(\.timeZone, SPARCFormat.zone)
+                Button("Use this time") {
+                    store.forecastFixedStartMinutes = SPARCFormat.minutes(fixedStartDraft)
+                    editsFixedStart = false
+                    Task { await load() }
+                }
+                .disabled(loading)
+            } else {
+                Button(comparison.fixedStartAt == nil ? "Enter the car’s start time" : "Set comparison time") {
+                    fixedStartDraft = store.forecastFixedStartMinutes.map(SPARCFormat.clockDate) ?? comparison.fixedStartAt ?? Date()
+                    editsFixedStart = true
+                }
+                if store.forecastFixedStartMinutes != nil {
+                    Button("Use the car’s reported time") {
+                        store.forecastFixedStartMinutes = nil
+                        Task { await load() }
+                    }
+                    .disabled(loading)
+                }
+            }
+        } header: {
+            Text("Estimated savings for the remaining plan")
+        } footer: {
+            let date = comparison.deadline.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: SPARCFormat.zone))
+            Text("Same \(SPARCFormat.decimal(comparison.energyKWh)) kWh by \(SPARCFormat.time(comparison.deadline)) on \(date), Chicago time. The comparison time applies only to this estimate.")
+        }
+    }
+
+    private func comparisonRow(_ label: String, cost: Double?, planned: Double?) -> some View {
+        LabeledContent {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(cost.map(SPARCFormat.money) ?? "Unavailable")
+                if let cost, let planned {
+                    let difference = cost - planned
+                    Text(difference >= 0 ? "\(SPARCFormat.money(difference)) saved" : "\(SPARCFormat.money(-difference)) more with SPARC")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } label: {
+            Text(label)
+        }
+    }
+
+    private func priceChart(_ forecast: ControllerChargeForecast) -> some View {
+        let prices = forecast.hours.compactMap(\.priceCents)
+        let low = min(0, prices.min() ?? 0)
+        let high = max(1, prices.max() ?? 1)
+        return Chart {
+            ForEach(forecast.intervals) { interval in
+                RectangleMark(xStart: .value("Start", interval.start), xEnd: .value("End", interval.end),
+                              yStart: .value("Low", low), yEnd: .value("High", high))
+                    .foregroundStyle(SPARCTheme.spark.opacity(0.25))
+            }
+            ForEach(forecast.hours) { hour in
+                if let price = hour.priceCents {
+                    RuleMark(xStart: .value("Start", max(hour.start, forecast.generatedAt)),
+                             xEnd: .value("End", hour.end), y: .value("Price", price))
+                        .foregroundStyle(.white)
+                        .lineStyle(StrokeStyle(lineWidth: 3))
+                }
+            }
+        }
+        .chartXScale(domain: forecast.generatedAt...forecast.dayEnd)
+        .chartYScale(domain: low...high)
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 3)) { value in
+                AxisValueLabel {
+                    if let date = value.as(Date.self) { Text(SPARCFormat.time(date)) }
+                }
+            }
+        }
+        .chartYAxisLabel("¢/kWh")
+        .frame(height: 170)
+        .accessibilityHidden(true)
+    }
+
+    private func hourLabel(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = SPARCFormat.zone
+        formatter.dateFormat = "h a z"
+        return formatter.string(from: date)
+    }
+
+    private func planMessage(_ forecast: ControllerChargeForecast) -> String {
+        switch forecast.manualState {
+        case "charging": return "Charge now is active. Green shows the automatic plan."
+        case "paused": return "Charging is paused. Green shows the automatic plan."
+        case "waiting": return "Charging was ended manually. Green shows the automatic plan."
+        default: break
+        }
+        if forecast.reason == "target_reached" { return "The battery is already at the target." }
+        if store.activeTeslaPlan?.wakeAllowed == false {
+            return "Green shows the lowest-cost plan. Actual charging times and cost may differ while waking is off."
+        }
+        if forecast.intervals.isEmpty { return "No price-based charging is scheduled before midnight." }
+        switch forecast.reason {
+        case "infeasible_deadline":
+            return "SPARC plans to charge as early as possible. There isn’t enough time to reach the target before departure."
+        case "deadline_protection", "grid_conversion_deadline_protection":
+            return "SPARC plans to charge early to protect your departure target."
+        case "missing_forecast_deadline_protection":
+            return "Some prices are missing, so SPARC plans to charge early to protect your departure target."
+        case "day_ahead_plan_live_reading_missing":
+            return "Green shows the charging times selected using day-ahead prices while live prices are unavailable."
+        default:
+            if forecast.intervals.first?.start == forecast.generatedAt {
+                return "The price plan includes this moment. It can change as prices and battery readings update."
+            }
+            return "SPARC plans to wait for the highlighted charging times."
+        }
+    }
+
+    @MainActor
+    private func load() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let updated = try await store.chargeForecast()
+            guard !Task.isCancelled else { return }
+            forecast = updated
+            errorMessage = nil
+        } catch {
+            guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
+            forecast = nil
+            if error.localizedDescription.contains("does not support that operation") {
+                errorMessage = "Update your SPARC stick to see the charging forecast."
+            } else {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -842,9 +1140,12 @@ private struct PlanContent: View {
         _onceTarget = State(initialValue: Self.onceTargets.contains(initial.targetPercent) ? initial.targetPercent : 90)
     }
 
+    @Environment(\.tonightPlan) private var tonightPlan
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                if let tonightPlan { TonightPlanSection(onSchedule: tonightPlan).padding(.bottom, 22) }
                 VStack(alignment: .leading, spacing: 6) {
                     Text(chargingRhythmTitle).sparcFont(30, weight: .bold).tracking(-0.9)
                         .fixedSize(horizontal: false, vertical: true)
@@ -899,7 +1200,7 @@ private struct PlanContent: View {
         let rates: HourlyRates? = (store.isDemo && store.isVirtualCarActive) ? HourlyRates.model(now: now) : nil
         var plan = PlanEstimate()
 
-        guard let goal = ScheduleEngine.effectiveGoal(weekly: draft, today: store.today, now: now) else {
+        guard var goal = ScheduleEngine.effectiveGoal(weekly: draft, today: store.today, now: now) else {
             plan.label = "Next up"
             plan.windowText = "Routine paused"
             plan.readyText = "Charge now is still available."
@@ -911,6 +1212,10 @@ private struct PlanContent: View {
             return plan
         }
 
+        if let limit = store.activeTeslaPlan?.teslaLimitPercent, goal.targetPercent > limit {
+            plan.warning = "Tesla’s \(limit)% limit caps this plan. Your SPARC goal stays at \(goal.targetPercent)%."
+            goal.targetPercent = limit
+        }
         let midnight = calendar.startOfDay(for: goal.departure)
         func fraction(_ date: Date) -> Double {
             let minutes = date.timeIntervalSince(midnight) / 60
@@ -1878,5 +2183,281 @@ struct SPARCNavigationButton: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .sparcSurface(radius: 22)
         .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Tonight and past nights (Plan tab)
+
+extension AppStore {
+    /// The routine has a charging window to show for tonight.
+    var planWindowShown: Bool {
+        guard effectiveGoal != nil, snapshot.windowEnd > snapshot.windowStart else { return false }
+        return showsTelemetry || (isControllerTest && weekly.mode == .fixed)
+    }
+
+    /// Energy from the battery now to the target, for the built-in car's price model.
+    var planEnergyToTarget: Double {
+        max(0, Double(snapshot.targetPercent - snapshot.batteryPercent)) / 100 * VirtualCarState.capacityKWh / VirtualCarState.efficiency
+    }
+
+    /// The price of delivering `energyKWh` at the car's charge power from `start`, hour by hour at the model's prices.
+    static func planModelCost(energyKWh: Double, from start: Date) -> Double {
+        let calendar = ScheduleEngine.chicagoCalendar
+        var remaining = energyKWh
+        var cursor = start
+        var total = 0.0
+        var steps = 0
+        while remaining > 0.0001, steps < 120 {
+            steps += 1
+            let hourEnd = calendar.dateInterval(of: .hour, for: cursor)?.end ?? cursor.addingTimeInterval(3600)
+            let supplied = min(remaining, VirtualCarState.powerKW * hourEnd.timeIntervalSince(cursor) / 3600)
+            total += supplied * VirtualCarState.exampleRate(at: cursor) / 100
+            remaining -= supplied
+            cursor = hourEnd
+        }
+        return total
+    }
+}
+
+private struct TonightPlanKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Set on the Plan tab's Tonight page: tonight's plan sits above the schedule, and this opens the schedule.
+    var tonightPlan: (() -> Void)? {
+        get { self[TonightPlanKey.self] }
+        set { self[TonightPlanKey.self] = newValue }
+    }
+}
+
+/// Tonight's plan and the Tesla's plan details, at the top of the Plan tab.
+struct TonightPlanSection: View {
+    @EnvironmentObject private var store: AppStore
+    let onSchedule: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TonightPlanCard(onSchedule: onSchedule)
+            if let plan = store.activeTeslaPlan {
+                SPARCCard(padding: 16) { TeslaPlanSummary(plan: plan) }
+            }
+        }
+    }
+}
+
+/// Tonight: the charging window, the cheapest hours, and what it costs so far.
+struct TonightPlanCard: View {
+    @EnvironmentObject private var store: AppStore
+    let onSchedule: () -> Void
+
+    private var snapshot: ChargeSnapshot { store.snapshot }
+    private var tesla: TeslaChargingPresentation? {
+        store.profileConnectionMode == .tesla ? TeslaChargingPresentation(store: store) : nil
+    }
+    private var state: ChargeState { tesla?.state ?? snapshot.state }
+    private var hasPlanWindow: Bool { store.planWindowShown }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "moon").font(.system(size: 16, weight: .semibold)).foregroundStyle(SPARCTheme.spark)
+                    .accessibilityHidden(true)
+                Text("Tonight").sparcFont(15.5, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .frame(minHeight: 44)
+            planBody
+        }
+        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sparcSurface(radius: 24)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("plan.tonight")
+    }
+
+    /// What the plan will cost: the controller's estimate, or for the built-in price model the spent amount plus
+    /// the cost of the energy still to come at the planned start.
+    private var planCost: Double? {
+        guard store.showsTelemetry else { return nil }
+        guard snapshot.costAvailable != false else { return nil }
+        guard (store.isDemo && store.isVirtualCarActive) else { return snapshot.estimatedCost }
+        let start = state == .charging ? Date.now : max(Date.now, hasPlanWindow ? snapshot.windowStart : .now)
+        return snapshot.estimatedCost + AppStore.planModelCost(energyKWh: store.planEnergyToTarget, from: start)
+    }
+
+    @ViewBuilder private var planBody: some View {
+        if tesla != nil, store.teslaChargesManually {
+            Text(state == .charging ? "Charging now" : "You choose when").sparcFont(22, weight: .bold).tracking(-0.44)
+                .accessibilityIdentifier("plan.teslaPlan")
+        } else if let campaign = store.activeCampaign {
+            if let window = store.campaignWindow {
+                Button(action: onSchedule) {
+                    HStack {
+                        Text(SPARCFormat.window(window.start, window.end)).sparcFont(22, weight: .bold)
+                            .foregroundStyle(SPARCTheme.spark).minimumScaleFactor(0.6).lineLimit(1)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right").foregroundStyle(SPARCTheme.muted)
+                    }.frame(minHeight: 44)
+                }.buttonStyle(SPARCPressStyle()).accessibilityIdentifier("plan.campaignSchedule")
+                Text("\(tesla == nil ? "\(campaign.initialBatteryPercent)% → " : "")\(store.activeTeslaPlan?.targetPercent ?? store.effectiveGoal?.targetPercent ?? campaign.targetBatteryPercent)% · \(campaign.nights) nights")
+                    .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+                if store.campaignIsStale {
+                    Text("Saved schedule · reconnect to confirm")
+                        .sparcFont(12).foregroundStyle(SPARCTheme.tertiary).padding(.top, 6)
+                }
+            } else {
+                Text(campaign.enabled ? "Nightly run finished" : "Nightly schedule paused")
+                    .sparcFont(22, weight: .bold)
+            }
+        } else if store.effectiveGoal == nil {
+            Text("Routine paused").sparcFont(22, weight: .bold).tracking(-0.44)
+        } else if state == .complete {
+            Text("Already at \(snapshot.targetPercent)%").sparcFont(22, weight: .bold).tracking(-0.44)
+        } else {
+            scheduleButton
+            if hasPlanWindow, let end = store.effectiveGoal?.departure, end > Date.now.addingTimeInterval(300) {
+                HomePlanTimeline(now: .now,
+                                 end: max(end, snapshot.windowEnd),
+                                 window: snapshot.windowStart...snapshot.windowEnd,
+                                 readyBy: store.effectiveGoal?.readyBy,
+                                 cheap: cheapIntervals(from: .now, to: max(end, snapshot.windowEnd)))
+                    .padding(.top, 12)
+            }
+            planFooter
+        }
+    }
+
+    private var scheduleButton: some View {
+        let text = hasPlanWindow ? SPARCFormat.window(snapshot.windowStart, snapshot.windowEnd) : "Waiting for the car"
+        return Button(action: onSchedule) {
+            HStack(spacing: 8) {
+                Text(text).sparcFont(22, weight: .bold).tracking(-0.44).monospacedDigit()
+                    .foregroundStyle(hasPlanWindow ? SPARCTheme.spark : .white)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.system(size: 12, weight: .bold)).foregroundStyle(SPARCTheme.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .disabled(store.busy)
+        .accessibilityLabel("Current schedule")
+        .accessibilityValue(text)
+        .accessibilityHint("Opens your charging schedule")
+        .accessibilityIdentifier("plan.schedule")
+    }
+
+    private var planFooter: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(store.isDemo ? "Estimated cost" : "Cost so far").foregroundStyle(SPARCTheme.muted)
+            Spacer(minLength: 8)
+            Text(planCostText).fontWeight(.semibold).monospacedDigit().multilineTextAlignment(.trailing)
+        }
+        .sparcFont(13)
+        .padding(.top, 12)
+        .overlay(alignment: .top) { Rectangle().fill(Color(white: 30 / 255)).frame(height: 1) }
+        .padding(.top, 12)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var planCostText: String {
+        guard let cost = planCost else { return "—" }
+        let money = SPARCFormat.money(cost)
+        if !store.isDemo { return money }
+        guard store.effectiveGoal != nil, store.displayedReadyTime != "—", store.displayedReadyTime != "Not scheduled" else { return money }
+        return "\(money) · ready by \(store.displayedReadyTime)"
+    }
+
+    /// The built-in car's hourly prices today; real prices come from the forecast instead.
+    private var hourlyRates: [Double]? {
+        guard store.isDemo && store.isVirtualCarActive else { return nil }
+        let calendar = ScheduleEngine.chicagoCalendar
+        let midnight = calendar.startOfDay(for: .now)
+        return (0..<24).map { hour in
+            VirtualCarState.exampleRate(at: calendar.date(bySettingHour: hour, minute: 0, second: 0, of: midnight) ?? midnight)
+        }
+    }
+
+    /// Stretches of the coming hours at the lowest price of the day, when the app knows hourly prices.
+    private func cheapIntervals(from start: Date, to end: Date) -> [ClosedRange<Date>] {
+        guard let rates = hourlyRates, let low = rates.min(), let high = rates.max(), high > low else { return [] }
+        let calendar = ScheduleEngine.chicagoCalendar
+        var result: [ClosedRange<Date>] = []
+        var cursor = start
+        var steps = 0
+        while cursor < end, steps < 120 {
+            steps += 1
+            let hourEnd = calendar.dateInterval(of: .hour, for: cursor)?.end ?? cursor.addingTimeInterval(3600)
+            let segmentEnd = min(hourEnd, end)
+            if VirtualCarState.exampleRate(at: cursor) <= low {
+                if let last = result.last, last.upperBound == cursor { result[result.count - 1] = last.lowerBound...segmentEnd }
+                else { result.append(cursor...segmentEnd) }
+            }
+            cursor = hourEnd
+        }
+        return result
+    }
+}
+
+/// Tonight, then each night SPARC charged, newest first: tap a date to open that night.
+struct PlanNightStrip: View {
+    let nights: [ChargingNight]
+    @Binding var selected: String?
+    var onForecast: (() -> Void)?
+
+    private static let label: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.timeZone = SPARCFormat.zone
+        formatter.dateFormat = "EEE d"
+        return formatter
+    }()
+
+    private func title(_ night: ChargingNight) -> String {
+        CampaignUpdate.date(night.night).map(Self.label.string(from:)) ?? night.night
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    chip("Tonight", id: nil)
+                    ForEach(nights) { night in chip(title(night), id: night.id) }
+                }
+                .padding(.horizontal, 16)
+            }
+            .scrollIndicators(.hidden)
+            if let onForecast {
+                Button(action: onForecast) {
+                    Image(systemName: "chart.xyaxis.line").font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(SPARCTheme.spark)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(SPARCPressStyle())
+                .accessibilityLabel("Rest-of-day forecast")
+                .accessibilityIdentifier("plan.forecast")
+                .padding(.trailing, 8)
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func chip(_ text: String, id: String?) -> some View {
+        let on = selected == id
+        return Button { selected = id } label: {
+            Text(text).sparcFont(14, weight: .semibold)
+                .foregroundStyle(on ? SPARCTheme.onSpark : .white)
+                .padding(.horizontal, 14).frame(minHeight: 36)
+                .background(on ? SPARCTheme.spark : SPARCTheme.control, in: Capsule())
+                .overlay(Capsule().stroke(on ? Color.clear : SPARCTheme.controlLine))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(SPARCPressStyle())
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityIdentifier("plan.night.\(id ?? "tonight")")
     }
 }

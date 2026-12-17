@@ -1,7 +1,9 @@
 {
   "name": "sparc-tesla-callback",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
-  "engines": {"node": "22.x"}
+  "engines": {"node": "22.x"},
+  "scripts": {"test": "node test-callback.mjs && node --test test-admin.mjs test-diagnostics.mjs test-ota.mjs", "dev": "node dev-server.mjs"},
+  "dependencies": {"@vercel/blob": "^2.3.0"}
 }

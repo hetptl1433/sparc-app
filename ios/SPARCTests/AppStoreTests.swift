@@ -86,6 +86,13 @@ private actor MockControllerClient: ControllerClient {
         if failedOperations.contains("givenAway") { throw ControllerConnectionError.unavailable("This SPARC box was reset for a new owner. Pair with it again to use it.") }
         return settings
     }
+    private var teslaPages: [Int: ControllerHistoryPage] = [:]
+    func setTeslaPages(_ pages: [Int: ControllerHistoryPage]) { teslaPages = pages }
+    func fetchTeslaHistory(vehicleId: String, cursor: Int?) async throws -> ControllerHistoryPage {
+        guard let page = teslaPages[cursor ?? 0] else { throw MockFailure.unavailable }
+        return page
+    }
+
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
         historyReads += 1
         throw ControllerConnectionError.unavailable("This controller has not provided charging history yet.")
@@ -512,6 +519,44 @@ final class AppStoreTests: XCTestCase {
             tesla: .init(configured: true, authorized: true, status: "connected", vehicleName: "My Tesla", error: nil,
                 vehicleId: "1", vehicles: [], keyPairingURL: nil, commandsReady: ready, chargeState: nil))
         return ControllerSettings(weekly: .default, today: nil, connections: connections)
+    }
+
+    @MainActor
+    func testSavingsHistoryReadsPastSplitNightAndStopsOnBrokenCursor() async throws {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let client = MockControllerClient(settings: teslaSettings(active: .tesla))
+        let fixture = HistoryInterfaceFixture(teslaCar: "7SAYGDEE5PF000000,modely,UltraRed,Induction20")
+        let full = try await fixture.fetchTeslaHistory(vehicleId: "1", cursor: nil)
+        var first = full, last = full
+        first.sessions = Array(full.sessions.prefix(3))
+        first.nextCursor = 3
+        last.sessions = Array(full.sessions.dropFirst(3))
+        await client.setTeslaPages([0: first, 3: last])
+        let store = AppStore(defaults: defaults, client: client, arguments: [])
+        await store.refresh()
+        await store.loadSavingsHistory(through: "2026-11-04")
+        XCTAssertEqual(store.selectedTeslaHistory?.sessions.count, 3)
+        await store.loadSavingsHistory(through: "2026-11-03")
+        XCTAssertEqual(store.chargingNights.first { $0.night == "2026-11-03" }?.sessions.count, 2)
+        XCTAssertNil(store.selectedTeslaHistory?.nextCursor)
+        await store.loadSavingsHistory(through: "", refresh: true)
+        XCTAssertEqual(store.selectedTeslaHistory?.sessions.count, full.sessions.count)
+        let nights = store.completeSavingsPages
+        let date = HistoryInterfaceFixture.now
+        for (window, expected) in [(SavingsWindow.week, 4), (.month, 5), (.year, 6), (.all, 7)] {
+            XCTAssertEqual(nights.filter { window.bounds(now: date).contains($0.id) }.count, expected)
+        }
+        let selection = SavingsSelection(window: .custom, from: CampaignUpdate.date("2026-11-03"),
+                                         to: CampaignUpdate.date("2026-11-04"))
+        let selected = nights.filter { selection.bounds(date).contains($0.id) }
+        XCTAssertEqual(selected.map(\.night), ["2026-11-04", "2026-11-03"])
+        XCTAssertEqual(ChargingNightTotals(selected, prices: [:]).savedNights, 2)
+        first.nextCursor = 0
+        await client.setTeslaPages([0: first])
+        await store.loadSavingsHistory(through: "", refresh: true)
+        XCTAssertTrue(store.teslaHistoryIsStale)
+        XCTAssertEqual(store.selectedTeslaHistory?.sessions.count, full.sessions.count)
     }
 
     @MainActor
@@ -1651,6 +1696,38 @@ final class AppStoreTests: XCTestCase {
         // No battery level said: the usual target is kept.
         _ = try await store.readyByVoice(at: sevenAM, percent: nil, calendar: calendar)
         XCTAssertEqual(store.today?.targetPercent, 85)
+    }
+
+    @MainActor
+    func testSiriChangesTheWeeklyRoutineAndTurnsItOffAndOn() async throws {
+        let (defaults, name) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 24, hour: 21, minute: 15))!
+        let client = MockControllerClient(snapshot: waitingSnapshot())
+        let store = AppStore(defaults: defaults, client: client, now: { now }, arguments: [], controllerID: { "pi" })
+        try await store.prepareForVoice()
+        let halfPastSix = calendar.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 6, minute: 30))!
+        let reply = try await store.changeScheduleByVoice(time: halfPastSix, percent: 90, weekends: false, calendar: calendar)
+        XCTAssertEqual(store.weekly.departureMinutes, 6 * 60 + 30)
+        XCTAssertEqual(store.weekly.targetPercent, 90)
+        XCTAssertNil(store.today, "The routine changes, not just tomorrow")
+        XCTAssertEqual(reply, "Done. Weekdays: 90% by 6:30 AM.")
+        // Weekday-only routine: there are no weekend mornings to set.
+        do {
+            _ = try await store.changeScheduleByVoice(time: halfPastSix, percent: nil, weekends: true, calendar: calendar)
+            XCTFail("expected an explanation")
+        } catch let error as SPARCVoiceError {
+            XCTAssertTrue(error.message.contains("no separate weekend mornings"))
+        }
+        let off = try await store.setScheduleByVoice(on: false)
+        XCTAssertFalse(store.weekly.enabled)
+        XCTAssertTrue(off.hasPrefix("Your weekly routine is off."))
+        let on = try await store.setScheduleByVoice(on: true)
+        XCTAssertTrue(store.weekly.enabled)
+        XCTAssertEqual(on, "Your weekly routine is on. Weekdays: 90% by 6:30 AM.")
+        XCTAssertEqual(store.scheduleByVoice(), "Weekdays: 90% by 6:30 AM.")
     }
 
     func testSiriDepartureTimeIsAlwaysTheNextOneAhead() {

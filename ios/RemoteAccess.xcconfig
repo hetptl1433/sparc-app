@@ -1,0 +1,6 @@
+// Public client settings only. Keep local defaults offline until an owner configures the project.
+SPARC_SUPABASE_PROJECT =
+SPARC_SUPABASE_KEY =
+#include? "RemoteAccess.local.xcconfig"
+// An empty expansion prevents the double slash from starting an xcconfig comment.
+SPARC_SUPABASE_URL = https:/$()/$(SPARC_SUPABASE_PROJECT).supabase.co

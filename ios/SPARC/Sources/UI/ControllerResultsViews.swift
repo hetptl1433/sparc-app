@@ -49,6 +49,7 @@ private struct ResultsPage<Content: View>: View {
     var lazyContent = false
     var headingID: String? = nil
     @ViewBuilder var content: Content
+    @Environment(\.tonightPlan) private var tonightPlan
     var body: some View {
         ScrollView {
             Group {
@@ -64,6 +65,7 @@ private struct ResultsPage<Content: View>: View {
         .background(SPARCTheme.background)
     }
     @ViewBuilder private var pageContents: some View {
+        if headingID == "plan.heading", let tonightPlan { TonightPlanSection(onSchedule: tonightPlan) }
         Text(title).sparcFont(30, weight: .bold).tracking(-0.9)
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier(headingID ?? "")
@@ -134,54 +136,13 @@ private struct ResultsStatus: View {
     }
 }
 
-private struct TeslaHistoryFreshness: View {
+struct TeslaHistoryFreshness: View {
     @EnvironmentObject private var store: AppStore
     var body: some View {
         // With nothing saved, a failed refresh is just "No data yet".
         let saved = !(store.selectedTeslaHistory?.sessions.isEmpty ?? true)
         ResultsStatus(stale: saved && store.teslaHistoryIsStale, loading: store.loadingTeslaHistory)
             .accessibilityIdentifier("history.teslaFreshness")
-    }
-}
-
-/// Real Tesla charges SPARC started: what they cost. A charge started right away has nothing to save against.
-private struct TeslaSavingsContent: View {
-    @EnvironmentObject private var store: AppStore
-    var body: some View {
-        TeslaHistoryFreshness()
-        if let history = store.selectedTeslaHistory, !history.sessions.isEmpty {
-            let week = history.week
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text("This week").sparcFont(13, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-                    Spacer()
-                    SPARCInfoButton("How it's calculated") {
-                        VStack(spacing: 0) {
-                            SPARCInfoRow("Energy added", "\(SPARCFormat.decimal(week.energyKWh)) kWh")
-                            Divider().overlay(SPARCTheme.controlLine)
-                            SPARCInfoRow("Electricity cost", ResultMetric.cost.text(week.costUSD), emphasized: true)
-                        }
-                        .padding(.horizontal, 16).sparcSurface(radius: 18)
-                        Text("Energy is what your Tesla reports adding, priced at ComEd's hourly supply rate. Delivery, taxes and fixed fees aren't included. Charges started right away have no savings to show.")
-                            .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.trailing, -10)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(ResultMetric.cost.text(week.costUSD))
-                        .sparcFont(60, weight: .bold).tracking(-1.8).monospacedDigit()
-                        .lineLimit(1).minimumScaleFactor(0.5).foregroundStyle(SPARCTheme.spark)
-                        .accessibilityIdentifier("savings.teslaCost")
-                    Text("spent").sparcFont(19, weight: .semibold).foregroundStyle(SPARCTheme.muted)
-                }
-                .accessibilityElement(children: .combine)
-            }
-            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
-            .sparcSurface(radius: 26)
-            ControllerWeekChart(week: week, metric: .cost)
-        } else if !store.loadingTeslaHistory {
-            NoDataYet()
-        }
     }
 }
 
@@ -249,72 +210,23 @@ private func savedText(_ amount: Double?) -> String {
     return amount < 0 ? "\(SPARCFormat.money(-amount)) extra" : "\(SPARCFormat.money(amount)) saved"
 }
 
-private struct ControllerWeekChart: View {
-    let week: HistoryWeek
-    let metric: ResultMetric
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("\(metric.rawValue) by charging night").sparcFont(14, weight: .semibold)
-                if metric != .savings {
-                    Spacer(minLength: 8)
-                    Text(metric.text(metric.total(week))).sparcFont(16, weight: .bold).monospacedDigit()
-                        .accessibilityIdentifier("savings.metricTotal")
-                }
-            }
-            Chart {
-                RuleMark(y: .value("Zero", 0)).foregroundStyle(SPARCTheme.controlLine)
-                ForEach(week.days) { day in
-                    if day.sessionCount > 0, let amount = metric.amount(day) {
-                        BarMark(x: .value("Day", day.date), y: .value(metric.rawValue, amount))
-                            .foregroundStyle(metric == .savings && amount < 0 ? SPARCTheme.warning : SPARCTheme.spark)
-                            .cornerRadius(4)
-                            .annotation(position: amount < 0 ? .bottom : .top, spacing: 4) {
-                                if metric == .savings {
-                                    Text(metric.text(amount)).sparcFont(11, weight: .semibold).monospacedDigit()
-                                        .foregroundStyle(amount < 0 ? SPARCTheme.warning : SPARCTheme.spark)
-                                }
-                            }
-                    }
-                }
-            }
-            .chartXScale(domain: week.days.map(\.date))
-            .chartXAxis {
-                AxisMarks(values: week.days.map(\.date)) { value in
-                    AxisValueLabel {
-                        if let day = value.as(String.self), let date = CampaignUpdate.date(day) {
-                            Text(resultDate(date, "EEE"))
-                        }
-                    }
-                }
-            }
-            .chartYAxis {
-                AxisMarks { value in
-                    AxisGridLine()
-                    AxisValueLabel {
-                        if let amount = value.as(Double.self) { Text(metric.text(amount)) }
-                    }
-                }
-            }
-            .frame(height: 190)
-        }
-        .padding(16).sparcSurface(radius: 22)
-        .accessibilityIdentifier("savings.weekChart")
-    }
-}
-
 struct ControllerSavingsView: View {
+    @State private var selection = SavingsSelection()
+    @State private var replaySelection = SavingsSelection(window: .all)
     @EnvironmentObject private var store: AppStore
     private var shown: HistoryCar { store.defaultHistoryCar }
     var body: some View {
         ResultsPage(title: "Savings") {
-            if shown == .tesla { TeslaSavingsContent() } else { CombinedSavingsContent() }
+            if shown == .tesla { TeslaNightsContent(selection: $selection) } else { CombinedSavingsContent(selection: $replaySelection) }
         }
         .refreshable {
             await store.refreshFromUser()
-            if shown == .tesla { await store.refreshTeslaHistory() } else { await store.refreshCombinedSavings() }
+            if shown == .tesla {
+                await store.loadSavingsHistory(through: selection.bounds(store.currentDate()).lowerBound, refresh: true)
+                await store.refreshChargingHabits()
+            } else { await store.refreshCombinedSavings() }
         }
-        .task(id: shown) { if shown == .tesla { await store.refreshTeslaHistory() } }
+
     }
 }
 
@@ -375,6 +287,7 @@ struct ControllerRecordsView: View {
                     SPARCInfoRow("Saved", session.savingsPercent.map { ResultMetric.savings.text($0) } ?? "Unavailable")
                 }
                 .padding(.horizontal, 16).sparcSurface(radius: 20)
+                historicalComparison(session)
                 if session.targetReachedByDeadline == false {
                     Label("Missed the ready-by time", systemImage: "exclamationmark.circle")
                         .sparcFont(13).foregroundStyle(SPARCTheme.warning)
@@ -400,6 +313,7 @@ struct ControllerRecordsView: View {
                     SPARCInfoRow("Ended", session.teslaOutcome)
                 }
                 .padding(.horizontal, 16).sparcSurface(radius: 20)
+                historicalComparison(session)
                 if session.energyPartial == true {
                     Label("Last reading missed · may be higher", systemImage: "exclamationmark.circle")
                         .sparcFont(13).foregroundStyle(SPARCTheme.warning)
@@ -407,6 +321,33 @@ struct ControllerRecordsView: View {
             }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { selected = nil } } }
             .preferredColorScheme(.dark)
+        }
+    }
+
+    @ViewBuilder private func historicalComparison(_ session: HistorySession) -> some View {
+        if let comparison = session.costComparison {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Cost comparisons").sparcFont(17, weight: .semibold)
+                VStack(spacing: 0) {
+                    SPARCInfoRow("Fixed-price supply", comparison.fixedPriceCostUSD.map(SPARCFormat.money) ?? "Unavailable")
+                    if let cost = comparison.fixedPriceCostUSD, let actual = session.costUSD, session.costFinal {
+                        let percent = cost > 1e-9 ? " · \(SPARCFormat.decimal((cost - actual) * 100 / cost))%" : ""
+                        SPARCInfoRow("Savings vs. fixed price", SPARCFormat.money(cost - actual) + percent)
+                    }
+                    if session.isTesla {
+                        SPARCInfoRow("Car’s fixed start", comparison.fixedStartCostUSD.map(SPARCFormat.money) ?? "Unavailable")
+                        if let cost = comparison.fixedStartCostUSD, let actual = session.costUSD, session.costFinal {
+                            SPARCInfoRow("Savings vs. fixed start", SPARCFormat.money(cost - actual))
+                        }
+                    }
+                    SPARCInfoRow("Ideal cost in hindsight", comparison.idealCostUSD.map(SPARCFormat.money) ?? "Unavailable")
+                }
+                Text(session.isTesla
+                     ? "Supply only, for the energy added to the battery. Ideal cost uses settled prices within the recorded charging window."
+                     : "Supply only. Ideal cost uses settled prices from the scheduled start to the ready-by time.")
+                    .sparcFont(13).foregroundStyle(SPARCTheme.muted)
+            }
+            .padding(16).sparcSurface(radius: 20)
         }
     }
 }

@@ -75,6 +75,29 @@ final class ChargingHabitsTests: XCTestCase {
         XCTAssertThrowsError(try routine.validate())
     }
 
+    func testAdviceRequiresHistoryFreshBatteryAndReserve() throws {
+        let json = """
+        {"asOf":"2026-12-18T01:00:00Z","days":14,
+         "learned":{"tomorrowPercent":22,"dailyPercent":20.0,"budgetPercent":30,"weeklyKWh":105},
+         "advice":{"lowCents":10,"usualCents":3,"batteryPercent":55,"reservePercent":20,
+                   "canSkip":true,"observedAt":"2026-12-18T00:55:00Z"}}
+        """
+        var data = try decode(json, as: ChargingInsights.self)
+        try data.validate()
+        XCTAssertNotNil(data.currentAdvice(at: data.asOf, battery: 55))
+        XCTAssertNil(data.currentAdvice(at: data.asOf, battery: 54))
+        XCTAssertNil(data.currentAdvice(at: data.asOf.addingTimeInterval(1800), battery: 55))
+        data.days = 13
+        XCTAssertThrowsError(try data.validate())
+        data.days = 14
+        data.advice?.batteryPercent = 49
+        XCTAssertThrowsError(try data.validate())
+        data.advice?.canSkip = false
+        try data.validate()
+        XCTAssertEqual(ChargingHabitsRequest.alertBody(vehicle: "123", alert: .weekly, enabled: true),
+                       ["vehicleId": .string("123"), "alert": .string("weekly"), "enabled": .bool(true)])
+    }
+
     func testBadMinutesAreRejected() throws {
         var habits = try decode(Self.habitsJSON, as: ChargingHabitsReply.self).habits
         habits.answer?.plugInMinutes = 1440
@@ -131,6 +154,25 @@ final class ChargingHabitsTests: XCTestCase {
     }
 
     #if DEBUG
+    @MainActor
+    func testOnlyUpdatedBoxesEnableInsights() async throws {
+        for legacy in [true, false] {
+            let fixture = HistoryInterfaceFixture(teslaCar: "5YJ3E1EA0PF000000,model3,PearlWhite,Aero18",
+                                                  teslaRoutine: true, teslaOptions: legacy ? ["legacy-habits"] : [])
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "ChargingHabitsTests.\(UUID().uuidString)"))
+            let store = AppStore(defaults: defaults, client: fixture, now: { HistoryInterfaceFixture.now },
+                                 arguments: [], controllerID: { "interface-test" }, controllerNameProvider: { nil })
+            await store.refresh()
+            XCTAssertFalse(store.supportsChargingInsights)
+            await store.refreshChargingHabits()
+            XCTAssertEqual(store.supportsChargingInsights, !legacy)
+            await store.saveChargingAlert(.weekly, enabled: true)
+            XCTAssertEqual(store.chargingHabits?.alerts?.weekly, legacy ? nil : true)
+            await store.saveChargingHabits(plugInMinutes: 1200)
+            XCTAssertEqual(store.chargingHabits?.answer?.plugInMinutes, 1200)
+        }
+    }
+
     @MainActor
     func testTheInterfaceFixtureAsksItsQuestion() async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "ChargingHabitsTests.\(UUID().uuidString)"))

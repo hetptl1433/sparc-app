@@ -90,6 +90,13 @@ struct HistoryDay: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct HistorySession: Codable, Equatable, Identifiable, Sendable {
+    struct CostComparison: Codable, Equatable, Sendable {
+        var energyKWh: Double
+        var fixedPriceCostUSD: Double?
+        var fixedStartCostUSD: Double?
+        var idealCostUSD: Double?
+    }
+
     var id: UUID
     var date: Date
     var start: Date
@@ -121,6 +128,7 @@ struct HistorySession: Codable, Equatable, Identifiable, Sendable {
     var lastObservedAt: Date? = nil
     var energySource: String? = nil
     var energyPartial: Bool? = nil
+    var costComparison: CostComparison? = nil
 
     static let teslaEndReasons: Set<String> = ["limit_reached", "stopped", "unplugged", "no_power", "not_observed"]
     var isTesla: Bool { car?.isTesla == true }
@@ -143,6 +151,11 @@ struct HistorySession: Codable, Equatable, Identifiable, Sendable {
                 .compactMap({ $0 }).allSatisfy(\.isFinite),
               (unpricedEnergyKWh ?? 0) >= 0, (energyKWh ?? 0) >= 0,
               targetBatteryPercent.map({ (50...100).contains($0) }) ?? true else { throw HistoryError.invalid }
+        if let costComparison {
+            guard let energyKWh, abs(costComparison.energyKWh - energyKWh) < 0.000_001,
+                  [costComparison.fixedPriceCostUSD, costComparison.fixedStartCostUSD, costComparison.idealCostUSD]
+                    .compactMap({ $0 }).allSatisfy(\.isFinite) else { throw HistoryError.invalid }
+        }
         if isTesla {
             // Real charges SPARC started: no simulated data, no deadline, and no claimed savings.
             guard let vehicle = car?.vehicleId, !vehicle.isEmpty, vehicle.count <= 32, vehicle.allSatisfy(\.isASCII),
@@ -168,6 +181,21 @@ struct TeslaHistory: Codable, Equatable, Sendable {
     var week: HistoryWeek
     var sessions: [HistorySession]
     var nextCursor: Int?
+
+    // Pages can split one night. Read past the first requested evening before treating it as complete.
+    func needsEarlier(through first: String) -> Bool {
+        guard nextCursor != nil else { return false }
+        return sessions.last.map { ChargingNight.key($0.start) >= first } ?? true
+    }
+
+    /// The in-memory list can span all controller pages. Bound the on-disk snapshot separately.
+    var cached: TeslaHistory {
+        guard sessions.count > 1000 else { return self }
+        var result = self
+        result.sessions = Array(sessions.prefix(1000))
+        result.nextCursor = 1000
+        return result
+    }
 
     func validate() throws {
         guard !vehicleId.isEmpty, generatedAt.timeIntervalSince1970.isFinite, sessions.count <= 1000,

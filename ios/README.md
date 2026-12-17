@@ -47,18 +47,21 @@ bash scripts/ios/test.sh
 
 ## Daily use
 
-- **Home:** current charge state, battery, realistic vehicle, target and ready time,
-  monthly savings estimate, current rate, and overnight plan. Its button always says
-  **Charge now**, including while waiting or when a charge has finished.
-- **Current schedule:** the small calendar button on the vehicle card opens the
-  summary. **Update just today** saves a temporary departure and target.
-  **Change weekly schedule** edits the saved routine. A temporary goal expires at
-  its departure without changing the routine.
-- **Charge:** immediate charge, pause, resume, and end controls with confirmation.
-- **Plan, Insights, Records:** the remaining daily-use tabs. Sample charts and
-  session examples appear only in demo mode; live views avoid invented data.
-- **Settings:** pair or reconnect the home controller, configure Wi-Fi, choose demo
-  or controller mode, and remove this iPhone's saved pairing.
+- **Home** shows the selected car’s charge state and current price. The Tesla savings tile covers the last seven days. The virtual car shows a labeled replay.
+- **Plan** shows tonight and the charging schedule. A temporary departure changes only the next charge.
+- **Charge** contains the controls for the selected vehicle.
+- **Savings** opens the date picker and **Totals**. Tap any row in Totals to see its charging nights. Tap a night to review costs, energy, prices and session events.
+- **Settings** includes charging history, connection options and **Savings comparison**.
+
+### How savings are calculated
+
+The Tesla view starts with the fixed-price plan. It compares electricity supply for the same recorded kWh using the controller’s dated fixed prices and the actual hourly supply cost. Delivery, taxes, fixed fees and energy lost between the outlet and battery are excluded. These figures estimate savings on charging, not the change in a household bill. Settings also offers hourly charging starting at 6 PM or at plug-in. A missing fixed price never triggers a switch to another comparison.
+
+A charging night follows its Chicago evening date. Starts before local noon belong to the previous evening. The 7-, 30- and 365-day windows include today. Custom dates include both endpoints. All history reads through the last available controller page for the selected Tesla. The offline snapshot holds up to 1,000 recent sessions. If a page may split a night, its boundary night stays out of the totals until the next page arrives.
+
+Only finished nights with complete energy, settled hourly costs and a matching comparison are included on both sides. The dollar saving is the sum of comparison costs minus the sum of SPARC costs. Divide by the total comparison cost and multiply by 100 to get the fixed-plan percentage. A zero denominator leaves the percentage unavailable. Higher costs appear as extra cost. No eligible nights means savings are unavailable.
+
+The virtual car uses a separate historical replay of up to 15 nights, including estimated delivery. Its filters only cover the installed replay. It never supplies figures for a Tesla.
 
 All schedule times use **America/Chicago**, including daylight-saving transitions.
 The ready buffer is 30 minutes before departure. The iPhone edits and displays the

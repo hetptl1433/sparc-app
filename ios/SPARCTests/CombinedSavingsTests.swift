@@ -24,6 +24,22 @@ final class CombinedSavingsTests: XCTestCase {
         XCTAssertThrowsError(try value.validate(kind:"simulation"))
         value = try report(); XCTAssertThrowsError(try value.validate(kind:"recorded"))
     }
+    func testReplayRangeKeepsInclusiveDatesAndPricedTotalsTogether() throws {
+        let original = try report()
+        let subset = original.inRange("2026-10-30"..."2026-11-01")
+        try subset.validate(kind: "simulation")
+        XCTAssertEqual(subset.nights.map(\.date), ["2026-10-30", "2026-10-31", "2026-11-01"])
+        XCTAssertEqual(subset.summary.pricedNightCount, 2)
+        XCTAssertEqual(subset.summary.unpricedNightCount, 1)
+        XCTAssertEqual(try XCTUnwrap(subset.summary.savingsUSD), 10.0579583334, accuracy: 1e-6)
+        let empty = original.inRange("2026-12-01"..."2026-12-10")
+        XCTAssertNil(empty.summary.savingsUSD)
+        XCTAssertNil(empty.totals(.fixedPlan))
+        var invalid = original
+        invalid.nights[0].date = "2026-02-31"
+        XCTAssertThrowsError(try invalid.validate(kind: "simulation"))
+    }
+
     func testSavingsFollowTheChosenComparison() throws {
         var value = try report()
         let fixed = try XCTUnwrap(value.totals(.fixedPlan))

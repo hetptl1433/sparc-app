@@ -552,6 +552,29 @@ final class ControllerProtocolTests: XCTestCase {
         XCTAssertTrue(lanOperations.isEmpty)
     }
 
+    func testReviewAndRemoveOneTeslaTimerThroughPairedPhone() async throws {
+        var paired = pairedController()
+        paired.bluetoothPeripheralID = UUID().uuidString
+        let bluetooth = RecordingBluetoothTransport()
+        let client = ControllerClientRouter(vault: MemoryControllerCredentialStore(paired), bluetooth: bluetooth,
+                                            lan: RecordingLANClient())
+        let review = try await client.reviewTeslaSchedules(vehicle: "123")
+        try review.validate(for: "123")
+        XCTAssertThrowsError(try review.validate(for: "456"))
+        let timer = try XCTUnwrap(review.schedules.first)
+        XCTAssertEqual(timer.startMinutes, 120)
+        XCTAssertEqual(timer.dayLabel, "Mon, Tue, Wed, Thu, Fri")
+        let reads = await bluetooth.operations
+        XCTAssertEqual(reads, ["tesla_charge_schedules"])
+        let receipt = try await client.removeTeslaSchedule(vehicle: "123", confirmation: timer.confirmation)
+        try receipt.validate(vehicle: "123", schedule: timer.id)
+        XCTAssertThrowsError(try receipt.validate(vehicle: "123", schedule: "999"))
+        let operations = await bluetooth.operations
+        let bodies = await bluetooth.bodies
+        XCTAssertEqual(operations, ["tesla_charge_schedules", "tesla_remove_charge_schedule"])
+        XCTAssertEqual(bodies.last, ["vehicleId": .string("123"), "confirmation": .string("review")])
+    }
+
     func testTeslaCommandRequiresMatchingAcceptedReceiptAndNeverRetries() async throws {
         var paired = pairedController()
         paired.bluetoothPeripheralID = UUID().uuidString
@@ -1104,6 +1127,13 @@ private actor RecordingBluetoothTransport: BluetoothControllerTransport {
         switch operation {
         case "get_settings": return try WireValue.dictionary(ControllerSettings(weekly: .default, today: nil))
         case "get_snapshot": return try WireValue.dictionary(ChargeSnapshot.demo())
+        case "tesla_charge_schedules":
+            return ["vehicleId": .string("123"), "schedules": .array([.object([
+                "id": .string("42"), "confirmation": .string("review"), "place": .string("home"),
+                "days": .number(62), "startMinutes": .number(120), "enabled": .bool(true), "oneTime": .bool(false)
+            ])])]
+        case "tesla_remove_charge_schedule":
+            return ["vehicleId": .string("123"), "removedId": .string("42")]
         case "tesla_command": return receiptOverride ?? ["accepted": .bool(true), "command": body["command"] ?? .null]
         default: return [:]
         }

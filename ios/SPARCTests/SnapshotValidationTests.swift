@@ -13,6 +13,38 @@ final class SnapshotValidationTests: XCTestCase {
         return snapshot
     }
 
+    func testAdaptiveTeslaPlanKeepsBothTargetsAndValidatesTheEffectiveGoal() throws {
+        var snapshot = presentationSnapshot(.charging)
+        XCTAssertNil(snapshot.teslaLimitPercent)
+        snapshot.virtualCar = false
+        snapshot.source = "TeslaFleetAPI"
+        snapshot.manualOnly = false
+        snapshot.scheduleAvailable = true
+        snapshot.targetPercent = 80
+        snapshot.requestedTargetPercent = 85
+        snapshot.teslaLimitPercent = 80
+        snapshot.planningPowerKW = 7.04
+        snapshot.planningPowerSource = "measured"
+        snapshot.planningAmps = 32
+        snapshot.planningVoltage = 220
+        snapshot.wakeAllowed = false
+        let bytes = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(ChargeSnapshot.self, from: bytes)
+        XCTAssertEqual(decoded, snapshot)
+        try decoded.validate()
+        snapshot.targetPercent = 85
+        XCTAssertThrowsError(try snapshot.validate())
+        snapshot.requestedTargetPercent = 80
+        snapshot.teslaLimitPercent = 90
+        snapshot.targetPercent = 80
+        try snapshot.validate()
+        snapshot.planningPowerKW = -1
+        XCTAssertThrowsError(try snapshot.validate())
+        snapshot.planningPowerKW = nil
+        snapshot.teslaLimitPercent = nil
+        try snapshot.validate()
+    }
+
     func testPlannerMetadataRoundTripsAndOlderSnapshotsRemainCompatible() throws {
         var snapshot = presentationSnapshot(.waiting)
         snapshot.smartCharging = true
@@ -31,6 +63,55 @@ final class SnapshotValidationTests: XCTestCase {
         XCTAssertNil(older.nextChargeAt)
         XCTAssertEqual(older.state, .waiting)
         try older.validate()
+    }
+
+    func testChargeForecastDecodesPartialWindowsNegativePricesAndUnknownHours() throws {
+        let data = Data("""
+        {
+          "generatedAt": "2026-12-12T04:45:00.123456Z",
+          "dayEnd": "2026-12-12T06:00:00Z",
+          "includesDelivery": true,
+          "hours": [
+            {"start": "2026-12-12T04:00:00Z", "priceCents": -1.25},
+            {"start": "2026-12-12T05:00:00Z", "priceCents": null}
+          ],
+          "planUpdatedAt": "2026-12-12T04:45:00Z",
+          "reason": "price_plan",
+          "manualState": null,
+          "plannedCostUSD": -0.02,
+          "intervals": [{"start": "2026-12-12T04:45:00.123456Z", "end": "2026-12-12T04:55:00Z"}]
+        }
+        """.utf8)
+        var forecast = try ControllerJSON.decoder.decode(ControllerChargeForecast.self, from: data)
+        try forecast.validate()
+        XCTAssertEqual(forecast.hours[0].priceCents, -1.25)
+        XCTAssertNil(forecast.hours[1].priceCents)
+        XCTAssertEqual(forecast.intervals[0].start, forecast.generatedAt)
+        XCTAssertNil(forecast.comparison)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json["comparison"] = ["energyKWh": 7.0, "deadline": "2026-12-12T14:00:00Z",
+                              "plannedCostUSD": -0.02, "fixedPriceCostUSD": 0.59, "fixedStartStatus": "missing"]
+        let withComparison = try ControllerJSON.decoder.decode(ControllerChargeForecast.self, from: JSONSerialization.data(withJSONObject: json))
+        try withComparison.validate()
+        XCTAssertEqual(withComparison.comparison?.fixedPriceCostUSD, 0.59)
+        XCTAssertNil(withComparison.comparison?.fixedStartCostUSD)
+        XCTAssertNil(forecast.lastDecision)
+        XCTAssertNil(forecast.measuredPower)
+        json["lastDecision"] = ["code": "start_while_awake", "at": "2026-12-12T04:35:00Z"]
+        json["measuredPower"] = ["powerKW": 7.04, "at": "2026-12-12T04:44:00Z"]
+        var observed = try ControllerJSON.decoder.decode(ControllerChargeForecast.self, from: JSONSerialization.data(withJSONObject: json))
+        try observed.validate()
+        XCTAssertTrue(observed.lastDecision?.explanation?.contains("awake") == true)
+        XCTAssertEqual(observed.measuredPower?.powerKW, 7.04)
+        observed.lastDecision?.code = "unknown"
+        XCTAssertNil(observed.lastDecision?.explanation)
+        observed.measuredPower?.at = observed.generatedAt.addingTimeInterval(-901)
+        XCTAssertThrowsError(try observed.validate())
+        observed.measuredPower = nil
+        observed.lastDecision?.at = observed.generatedAt.addingTimeInterval(1)
+        XCTAssertThrowsError(try observed.validate())
+        forecast.intervals[0].end = forecast.dayEnd.addingTimeInterval(1)
+        XCTAssertThrowsError(try forecast.validate())
     }
 
     func testChargingPresentationUsesActualStateDespiteFutureOptimizerPlan() {

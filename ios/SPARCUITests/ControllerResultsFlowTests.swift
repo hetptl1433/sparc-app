@@ -40,6 +40,50 @@ final class ControllerResultsFlowTests: XCTestCase {
         element.tap()
     }
 
+    func testTeslaSavingsWindowsAndNightDetail() {
+        app.terminate()
+        app.launchArguments += ["--tesla-car", "7SAYGDEE5PF000000,modely,UltraRed,Induction20", "--tesla-routine"]
+        app.launch()
+        XCTAssertTrue(app.descendants(matching: .any)["vehicle.teslaRender"].waitForExistence(timeout: 10))
+        openTab("insights")
+        let value = app.staticTexts["savings.total"]
+        XCTAssertTrue(value.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["savings.basis"].label.contains("Fixed-price"))
+        XCTAssertTrue(app.staticTexts["savings.percent"].label.contains("%"))
+        XCTAssertTrue(value.label.contains("$"))
+        let weekAmount = value.label
+        capture("fixed-savings-week")
+        app.buttons["savings.totals"].tap()
+        let all = app.buttons["savings.overview.All history"]
+        XCTAssertTrue(all.waitForExistence(timeout: 5))
+        XCTAssertTrue(all.label.contains("%"))
+        let periods = ["Last 7 days", "Last 30 days", "Last 365 days", "All history"]
+        let amounts = periods.map { app.buttons["savings.overview." + $0].label.components(separatedBy: "$").last }
+        XCTAssertEqual(Set(amounts).count, 4)
+        capture("fixed-savings-totals")
+        all.tap()
+        XCTAssertTrue(app.buttons["savings.period"].waitForExistence(timeout: 5))
+        for window in ["Last 30 days", "Last 365 days", "All history", "Custom dates"] {
+            let menu = app.buttons["savings.period"]
+            menu.tap()
+            let choice = app.buttons[window]
+            XCTAssertTrue(choice.waitForExistence(timeout: 4))
+            choice.tap()
+            XCTAssertTrue(menu.label.contains(window))
+            if window == "Custom dates" { XCTAssertEqual(value.label, weekAmount) }
+            else { XCTAssertNotEqual(value.label, weekAmount) }
+        }
+        XCTAssertTrue(app.datePickers["savings.from"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.datePickers["savings.through"].exists)
+        capture("fixed-savings-custom")
+        let night = app.buttons["savings.night.2026-11-05"]
+        for _ in 0..<4 where !night.exists { app.swipeUp() }
+        tapClearOfTabBar(night)
+        XCTAssertTrue(app.staticTexts["night.title"].waitForExistence(timeout: 5))
+        capture("fixed-savings-detail")
+        XCTAssertTrue(app.buttons["night.older"].isEnabled)
+    }
+
     func testRecordsKeepExtraCostAndUnavailableAmountsVisible() {
         openTab("home")
         app.buttons["home.settings"].tap()
@@ -243,10 +287,10 @@ final class ControllerResultsFlowTests: XCTestCase {
     /// Every command stays on offer. One that can't work right now says why, and nothing reaches the car.
     func testTeslaCommandsThatCantWorkSayWhy() {
         let cases: [(state: String, extra: [String], status: String, button: String, warning: String)] = [
-            ("unplugged", [], "Parked · not charging", "home.chargeNow", "Your Tesla isn't plugged in"),
-            ("complete", [], "Charge complete", "home.chargeNow", "Your Tesla is already charged"),
-            ("away", [], "Away from home", "home.chargeNow", "Your Tesla isn't at home"),
-            ("asleep", ["--tesla-charging-only"], "Asleep · not charging", "home.resume", "Your Tesla is asleep"),
+            ("unplugged", [], "Unplugged", "home.chargeNow", "Your Tesla isn't plugged in"),
+            ("complete", [], "Ready", "home.chargeNow", "Your Tesla is already charged"),
+            ("away", [], "Away", "home.chargeNow", "Your Tesla isn't at home"),
+            ("asleep", ["--tesla-charging-only"], "Asleep", "home.resume", "Your Tesla is asleep"),
         ]
         for item in cases {
             launchTesla(item.state, item.extra)
@@ -270,12 +314,31 @@ final class ControllerResultsFlowTests: XCTestCase {
 
     func testAnAsleepTeslaIsWokenWhenTheOwnerAllowedIt() {
         launchTesla("asleep")
-        assertStatus("Asleep · not charging")
-        XCTAssertTrue(app.staticTexts["home.chargeStatusDetail"].label.contains("SPARC wakes it when you tap a command."))
+        assertStatus("Asleep")
+        XCTAssertTrue((app.staticTexts["home.chargeStatus"].value as? String ?? "").contains("SPARC wakes it when you tap a command."))
         app.buttons["home.resume"].tap()
         XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 2), "No warning when SPARC may wake the car")
-        assertStatus("Charging now")
+        assertStatus("Charging")
         capture("tesla-woken-charging")
+    }
+
+    func testChargingInsightsAndIndependentNotifications() {
+        launchTesla("stopped", ["--tesla-routine"])
+        XCTAssertTrue(app.buttons["home.settings"].waitForExistence(timeout: 8))
+        app.buttons["home.settings"].tap()
+        tapClearOfTabBar(app.buttons["settings.chargingInsights"])
+        XCTAssertTrue(app.staticTexts["Last 7 nights"].waitForExistence(timeout: 6))
+        let weekly = app.switches["insights.weekly"].firstMatch
+        let daily = app.switches["insights.daily"].firstMatch
+        let advice = app.switches["insights.advice"].firstMatch
+        tapClearOfTabBar(weekly)
+        let on = NSPredicate(format: "value == '1'")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: on, object: weekly)], timeout: 5), .completed)
+        XCTAssertEqual(daily.value as? String, "0")
+        XCTAssertEqual(advice.value as? String, "0")
+        weekly.tap()
+        let off = NSPredicate(format: "value == '0'")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: off, object: weekly)], timeout: 5), .completed)
     }
 
     func testTeslaSettingsShowPermissionsAndSaveHome() {
@@ -346,6 +409,62 @@ final class ControllerResultsFlowTests: XCTestCase {
         XCTAssertEqual(field.value as? String, "SPARC")
     }
 
+    func testAnOfferedSoftwareUpdateCanBeScheduledFromTheBoxSettings() {
+        launchTesla("stopped", ["--profile-name", "Garage", "--tesla-options", "update-available"])
+        app.buttons["home.settings"].tap()
+        let row = app.buttons["settings.profile"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        let flagged = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Update available"), object: row)
+        XCTAssertEqual(XCTWaiter.wait(for: [flagged], timeout: 8), .completed, "The box row shows the offer: \(String(describing: row.value))")
+        XCTAssertTrue(row.label.hasPrefix("Garage"), row.label)
+        row.tap()
+        let open = app.buttons["profile.softwareUpdate"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        tapClearOfTabBar(open)
+        let status = app.descendants(matching: .any)["update.status"]
+        let offered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Update available"), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [offered], timeout: 8), .completed, status.exists ? status.label : "no status")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "1.1.0")).firstMatch.exists, "Shows the offered version")
+        XCTAssertTrue(app.staticTexts["Faster Tesla checks"].exists || app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Faster Tesla checks")).firstMatch.exists)
+        XCTAssertTrue(app.buttons["update.install"].exists)
+        capture("software-update-offer")
+        tapClearOfTabBar(app.buttons["update.tonight"])
+        let tonight = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Installs tonight"), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [tonight], timeout: 8), .completed, status.label)
+        XCTAssertFalse(app.buttons["update.tonight"].exists, "Tonight is chosen once")
+        XCTAssertTrue(app.buttons["update.install"].exists, "Install now stays possible")
+        // Update notifications are this iPhone's own choice, apart from automatic updates.
+        let notify = app.switches["update.notify"]
+        for _ in 0..<4 where !(notify.exists && notify.isHittable) { app.swipeUp() }
+        XCTAssertTrue(notify.waitForExistence(timeout: 5))
+        XCTAssertEqual(notify.value as? String, "1")
+        let automatic = app.switches["update.auto"]
+        XCTAssertEqual(automatic.value as? String, "0", "Automatic updates start off")
+        notify.switches.firstMatch.exists ? notify.switches.firstMatch.tap() : notify.tap()
+        let off = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "0"), object: notify)
+        XCTAssertEqual(XCTWaiter.wait(for: [off], timeout: 8), .completed)
+        XCTAssertEqual(automatic.value as? String, "0", "Notifications don't change automatic updates")
+        capture("software-update-tonight")
+    }
+
+    func testABoxFromBeforeSoftwareUpdatesSaysItNeedsAOneTimeUpdate() {
+        launchTesla("stopped", ["--profile-name", "Garage"])
+        app.buttons["home.settings"].tap()
+        let row = app.buttons["settings.profile"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        XCTAssertEqual(row.value as? String ?? "", "", "A box from before software updates isn't flagged")
+        row.tap()
+        let open = app.buttons["profile.softwareUpdate"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        let legacy = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Legacy version"), object: open)
+        XCTAssertEqual(XCTWaiter.wait(for: [legacy], timeout: 8), .completed, open.label)
+        tapClearOfTabBar(open)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "one-time update")).firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["update.install"].exists)
+        XCTAssertFalse(app.buttons["update.check"].exists)
+        capture("software-update-legacy")
+    }
+
     func testTheBoxCanBeResetForANewOwner() {
         launchTesla("stopped", ["--profile-name", "Garage"])
         app.buttons["home.settings"].tap()
@@ -373,7 +492,7 @@ final class ControllerResultsFlowTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 10))
         let ready = app.staticTexts["home.chargeStatus"]
-        let confirmed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Target reached"), object: ready)
+        let confirmed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Ready"), object: ready)
         XCTAssertEqual(XCTWaiter.wait(for: [confirmed], timeout: 18), .completed,
                        "Wait for confirmed controller data before refreshing or saving")
     }
@@ -401,11 +520,16 @@ final class ControllerResultsFlowTests: XCTestCase {
             XCTAssertTrue(completed.label.contains("Updated"), completed.label)
             XCTAssertFalse(processing.exists, "Processing must finish after the real controller read")
             let connection = app.buttons[tab == "home" ? "home.connection" : "charge.connection"]
-            XCTAssertEqual(connection.label, tab == "home" ? "SPARC box, connected" : "SPARC box connected. Open connection", "A completed refresh must retain a confirmed connection")
+            if tab == "home" {
+                XCTAssertFalse(connection.label.contains("offline") || connection.label.contains("connecting"),
+                               "A completed refresh must retain a confirmed connection: \(connection.label)")
+            } else {
+                XCTAssertEqual(connection.label, "SPARC box connected. Open connection", "A completed refresh must retain a confirmed connection")
+            }
             capture("controller-refresh-complete-\(tab)")
         }
         openTab("home")
-        XCTAssertEqual(app.staticTexts["home.chargeStatus"].label, "Target reached")
+        XCTAssertEqual(app.staticTexts["home.chargeStatus"].label, "Ready")
     }
 
     func testDelayedSaveShowsProcessingUntilConfirmed() {

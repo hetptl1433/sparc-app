@@ -47,14 +47,16 @@ enum OnboardingState {
 
 /// First launch: one step per screen, one obvious button, and everything technical done by itself.
 /// The box comes first: welcome → plug in → find and pair the SPARC box (its code, 0000, is tried by itself) → its
-/// Wi-Fi → your name → the car → home (a Tesla only) → your routine → a smart plug (optional) → done. A box already set
+/// Wi-Fi → your name → the car → home (a Tesla only) → your routine → a smart plug (optional) → a SPARC account and
+/// remote access (optional, when the app has a server) → done. A box already set
 /// up from another iPhone stops after your name. Whatever the Tesla already knows is filled in rather than asked.
 /// Setting up another box from the app runs the same steps from "plug in", without your name, with a close button.
 struct OnboardingView: View {
-    enum Step: Int, CaseIterable { case welcome, plugIn, find, wifi, name, car, home, routine, plug, done }
+    enum Step: Int, CaseIterable { case welcome, plugIn, find, wifi, name, car, home, routine, plug, remote, done }
 
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var manager: ProvisioningManager
+    @EnvironmentObject private var remote: RemoteAccess
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -105,6 +107,9 @@ struct OnboardingView: View {
     @State private var plugPassword = ""
     @State private var pairingPlug = false
     @State private var plugSummary: String?
+    // Your SPARC account (optional).
+    @State private var accountName = ""
+    @State private var accountPhone = ""
     @FocusState private var focusedField: Field?
 
     private enum Field { case code, name, plugPassword }
@@ -188,7 +193,7 @@ struct OnboardingView: View {
         case .car: 2
         case .home: 3
         case .routine: 4
-        case .plug, .done: 5
+        case .plug, .remote, .done: 5
         }
     }
 
@@ -226,6 +231,7 @@ struct OnboardingView: View {
         case .home: home
         case .routine: routine
         case .plug: plug
+        case .remote: remoteQuestion
         case .done: done
         }
     }
@@ -618,7 +624,7 @@ struct OnboardingView: View {
                                      : "finishes charging by its departure time"
         return HStack(alignment: .top, spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(SPARCTheme.warning).accessibilityHidden(true)
-            Text("\(facts.carName ?? "Your Tesla") has its own Scheduled Charging on: it \(when). Turn it off in the Tesla app so the car doesn't start charging while SPARC waits for cheaper hours.")
+            Text("\(facts.carName ?? "Your Tesla") has its own Scheduled Charging on: it \(when). After setup, review the timer on SPARC’s charging screen. You can link a daily Home window as a backup.")
                 .sparcFont(13).foregroundStyle(SPARCTheme.muted).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -628,6 +634,54 @@ struct OnboardingView: View {
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(SPARCTheme.warning.opacity(0.3)))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("onboarding.ownSchedule")
+    }
+
+    /// The SPARC account, optional: Continue with Apple, your name and phone, then remote access for this box.
+    @ViewBuilder private var remoteQuestion: some View {
+        VStack(spacing: 0) {
+            if !remote.signedIn {
+                icon("person.crop.circle.badge.plus", size: 42)
+                title("Create your SPARC account").padding(.top, 24)
+                subtitle("Alerts and remote access. Optional.")
+                nearbyNote("Without an account, SPARC works only near your box.")
+            } else if remote.needsProfile {
+                icon("person.text.rectangle", size: 40)
+                title("About you").padding(.top, 24)
+                subtitle("For your SPARC account.")
+                AccountDetailsForm(name: $accountName, phone: $accountPhone).padding(.top, 24)
+            } else if !remote.profileLoaded || remote.supported == nil {
+                ProgressView().tint(.white).padding(.top, 60)
+            } else {
+                icon("globe", size: 42)
+                title("Turn on remote access?").padding(.top, 24)
+                subtitle("Reach your SPARC box from anywhere. Locked end to end.")
+                nearbyNote("Without it, SPARC works only near your box.")
+            }
+            errorLine
+        }
+    }
+
+    private func nearbyNote(_ text: String) -> some View {
+        Label(text, systemImage: "location.slash")
+            .sparcFont(13).foregroundStyle(SPARCTheme.warning)
+            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 16)
+            .accessibilityIdentifier("onboarding.nearbyOnly")
+    }
+
+    private func turnOnRemote() async {
+        if await remote.turnOn(), step == .remote { go(.done) }
+    }
+
+    private func createAccount() async {
+        guard await remote.saveProfile(name: accountName, phone: accountPhone) else { return }
+        finishAccountStepIfDone()
+    }
+
+    /// Signed in with a name: done here unless this box can still turn on remote access.
+    private func finishAccountStepIfDone() {
+        guard step == .remote, remote.signedIn, remote.profileLoaded, remote.profile != nil else { return }
+        if remote.supported != true || remote.isOn { go(.done) }
     }
 
     @ViewBuilder private var plug: some View {
@@ -816,6 +870,21 @@ struct OnboardingView: View {
                 quiet("Skip, no plug") { store.errorMessage = nil; go(.done) }
                     .accessibilityIdentifier("onboarding.skipPlug")
             }
+        case .remote:
+            if !remote.signedIn {
+                CloudSignInButton { finishAccountStepIfDone() }
+            } else if remote.needsProfile {
+                primary("Create account", busy: remote.working) { Task { await createAccount() } }
+                    .disabled(remote.working)
+                    .accessibilityIdentifier("onboarding.createAccount")
+            } else if remote.profileLoaded, remote.supported == true, !remote.isOn {
+                primary("Turn on", busy: remote.working) { Task { await turnOnRemote() } }
+                    .disabled(remote.working)
+                    .accessibilityIdentifier("onboarding.remoteOn")
+            }
+            quiet("Not now") { remote.errorMessage = nil; go(.done) }
+                .disabled(remote.working)
+                .accessibilityIdentifier("onboarding.remoteSkip")
         case .done:
             primary("Go to Home") { onFinish() }.accessibilityIdentifier("onboarding.finish")
         }
@@ -916,6 +985,12 @@ struct OnboardingView: View {
     }
 
     private func go(_ next: Step) {
+        // Before finishing, a box that can be reached from anywhere asks once. "Not now" leaves it nearby only.
+        if next == .done, step != .remote, !catchUp, RemoteAccess.isAvailable, !store.isDemo,
+           !remote.signedIn || remote.needsProfile || !remote.isOn {
+            go(.remote)
+            return
+        }
         focusedField = nil
         step = next
         switch next {
@@ -925,6 +1000,14 @@ struct OnboardingView: View {
         case .name: typedName = ownerName
         case .home: store.errorMessage = nil; changingHome = false
         case .routine: loadRoutine()
+        case .remote:
+            remote.errorMessage = nil
+            Task {
+                await remote.refresh(force: true)
+                if remote.signedIn, !remote.profileLoaded { await remote.refreshAccount() }
+                // Signed in already, on a box too old for remote access or with it on: nothing to ask.
+                finishAccountStepIfDone()
+            }
         case .plug:
             store.errorMessage = nil
             foundPlugs = nil; plugNeedingPassword = nil; plugPassword = ""
@@ -1158,6 +1241,7 @@ struct OnboardingView: View {
         let message: String? = switch step {
         case .car: store.errorMessage.map(TeslaMessage.friendly)
         case .plug: store.errorMessage
+        case .remote: remote.errorMessage
         default: manager.errorMessage
         }
         if let message {
@@ -1223,10 +1307,23 @@ extension View {
     /// The guided setup for another SPARC box, over the whole screen: the same steps as the first launch.
     func newBoxSetup(isPresented: Binding<Bool>, store: AppStore, manager: ProvisioningManager) -> some View {
         fullScreenCover(isPresented: isPresented) {
-            OnboardingView(newBox: true) { isPresented.wrappedValue = false }
-                .environmentObject(store)
-                .environmentObject(manager)
+            NewBoxSetupContent(isPresented: isPresented, store: store, manager: manager)
         }
+    }
+}
+
+/// Hands the setup cover the same remote-access state as the rest of the app.
+private struct NewBoxSetupContent: View {
+    let isPresented: Binding<Bool>
+    let store: AppStore
+    let manager: ProvisioningManager
+    @EnvironmentObject private var remote: RemoteAccess
+
+    var body: some View {
+        OnboardingView(newBox: true) { isPresented.wrappedValue = false }
+            .environmentObject(store)
+            .environmentObject(manager)
+            .environmentObject(remote)
     }
 }
 

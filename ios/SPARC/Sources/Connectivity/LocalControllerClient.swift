@@ -26,6 +26,7 @@ protocol ControllerClient: Sendable {
     func fetchSnapshot() async throws -> ChargeSnapshot
     func fetchSettings() async throws -> ControllerSettings
     func fetchRates(day: String) async throws -> ControllerRatePage
+    func fetchChargeForecast(fixedStartMinutes: Int?) async throws -> ControllerChargeForecast
     func fetchCombinedSavings(kind: String) async throws -> CombinedSavingsReport
     func saveSleepWindows(_ value: SleepWindowUpdate) async throws
     func saveWeekly(_ value: WeeklySchedule) async throws
@@ -55,6 +56,9 @@ protocol ControllerClient: Sendable {
     /// Removes one Tesla account, or every account when `accountId` is nil.
     func disconnectTesla(accountId: String?) async throws
     func activateConnection(_ mode: ControllerConnectionMode) async throws
+    func reviewTeslaSchedules(vehicle: String) async throws -> TeslaScheduleReview
+    func setTeslaBackup(vehicle: String, change: TeslaBackupChange) async throws -> TeslaBackupReceipt
+    func removeTeslaSchedule(vehicle: String, confirmation: String) async throws -> TeslaScheduleRemoval
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws
     /// Wake the selected Tesla, or save or forget its home. The Pi replies with its Tesla state, read next.
     func teslaAction(_ action: TeslaAction) async throws
@@ -73,8 +77,17 @@ protocol ControllerClient: Sendable {
     func fetchChargingHabits() async throws -> ChargingHabits
     /// Saves the time you usually plug in (minutes after midnight, Chicago), or forgets it with nil.
     func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits
+    func saveChargingAlert(vehicle: String, alert: ChargingAlert, enabled: Bool) async throws -> ChargingHabits
     /// Answers the Pi's question about the latest plug-in. Returns the charging state it replied with, if whole.
     func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot?
+    /// Remote access through the SPARC relay (boxes with the `remote-relay` capability).
+    func remoteStatus() async throws -> RemoteLinkStatus
+    func remoteLink(config: CloudConfig, code: String) async throws -> RemoteLinkStatus
+    func remoteUnlink() async throws -> RemoteLinkStatus
+    /// Software updates (boxes with `software-update`); an older box says it doesn't know the request.
+    func softwareUpdate(_ request: SoftwareUpdateRequest) async throws -> SoftwareUpdateStatus
+    /// How the last request reached the box; nil when unknown.
+    func currentRoute() async -> ControllerRoute?
 }
 
 /// Requests for the box's name, for disconnecting a phone and for resetting the Pi.
@@ -108,6 +121,15 @@ enum TeslaAccountBody {
 extension ControllerClient {
     func commandReply(_ command: String) async throws -> ChargeSnapshot? { try await self.command(command); return nil }
     func usesSlowLink() async -> Bool { false }
+    func remoteStatus() async throws -> RemoteLinkStatus { throw ControllerConnectionError.unavailable(RemoteAccessRequest.updateBox) }
+    func remoteLink(config: CloudConfig, code: String) async throws -> RemoteLinkStatus {
+        throw ControllerConnectionError.unavailable(RemoteAccessRequest.updateBox)
+    }
+    func remoteUnlink() async throws -> RemoteLinkStatus { throw ControllerConnectionError.unavailable(RemoteAccessRequest.updateBox) }
+    func softwareUpdate(_ request: SoftwareUpdateRequest) async throws -> SoftwareUpdateStatus {
+        throw ControllerConnectionError.unavailable(SoftwareUpdateRequest.legacyMessage)
+    }
+    func currentRoute() async -> ControllerRoute? { nil }
     func saveSleepWindows(_ value: SleepWindowUpdate) async throws { throw ControllerConnectionError.unavailable("Update your SPARC box for Apple Calendar schedules.") }
     func fetchCombinedSavings(kind: String) async throws -> CombinedSavingsReport {
         throw ControllerConnectionError.unavailable("Update your SPARC box for combined savings.")
@@ -115,8 +137,20 @@ extension ControllerClient {
     func fetchRates(day: String) async throws -> ControllerRatePage {
         throw ControllerConnectionError.unavailable("Update your SPARC box's software to see hourly rate history.")
     }
+    func fetchChargeForecast(fixedStartMinutes: Int?) async throws -> ControllerChargeForecast {
+        throw ControllerConnectionError.unavailable("Update your SPARC stick to see the charging forecast.")
+    }
     func activateConnection(_ mode: ControllerConnectionMode) async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box to select the active charging provider.")
+    }
+    func reviewTeslaSchedules(vehicle: String) async throws -> TeslaScheduleReview {
+        throw ControllerConnectionError.unavailable("Update your SPARC stick to manage Tesla schedules.")
+    }
+    func setTeslaBackup(vehicle: String, change: TeslaBackupChange) async throws -> TeslaBackupReceipt {
+        throw ControllerConnectionError.unavailable("Update your SPARC box to link a Tesla timer.")
+    }
+    func removeTeslaSchedule(vehicle: String, confirmation: String) async throws -> TeslaScheduleRemoval {
+        throw ControllerConnectionError.unavailable("Update your SPARC stick to manage Tesla schedules.")
     }
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
         throw ControllerConnectionError.unavailable("Update your SPARC box to send Tesla charging commands.")
@@ -140,6 +174,9 @@ extension ControllerClient {
         throw ControllerConnectionError.unavailable(ControllerAccountRequest.newOwnerUpdate)
     }
     func fetchChargingHabits() async throws -> ChargingHabits {
+        throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
+    }
+    func saveChargingAlert(vehicle: String, alert: ChargingAlert, enabled: Bool) async throws -> ChargingHabits {
         throw ControllerConnectionError.unavailable(ChargingHabitsRequest.updateMessage)
     }
     func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits {
@@ -236,6 +273,10 @@ actor LocalControllerClient: ControllerClient {
     func fetchRates(day: String) async throws -> ControllerRatePage {
         try decode(try await exchange(operation: "get_rates", body: ["day": .string(day)]))
     }
+    func fetchChargeForecast(fixedStartMinutes: Int?) async throws -> ControllerChargeForecast {
+        let body: [String: WireValue] = fixedStartMinutes.map { ["fixedStartMinutes": .number(Double($0))] } ?? [:]
+        return try decode(try await exchange(operation: "get_charge_forecast", body: body))
+    }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
         var body: [String: WireValue] = ["limit": .number(8)]
         if let cursor { body["cursor"] = .number(Double(cursor)) }
@@ -295,6 +336,20 @@ actor LocalControllerClient: ControllerClient {
         _ = try await exchange(operation: ControllerAccountRequest.saveProfile, body: ControllerAccountRequest.profileBody(name))
     }
     func forgetThisPhone() async throws { _ = try await exchange(operation: ControllerAccountRequest.forgetPhone) }
+    func remoteStatus() async throws -> RemoteLinkStatus {
+        try RemoteAccessRequest.decode(try await exchange(operation: RemoteAccessRequest.status))
+    }
+    func remoteLink(config: CloudConfig, code: String) async throws -> RemoteLinkStatus {
+        try RemoteAccessRequest.decode(try await exchange(operation: RemoteAccessRequest.link,
+                                                          body: RemoteAccessRequest.linkBody(config: config, code: code)))
+    }
+    func remoteUnlink() async throws -> RemoteLinkStatus {
+        try RemoteAccessRequest.decode(try await exchange(operation: RemoteAccessRequest.unlink))
+    }
+    func softwareUpdate(_ request: SoftwareUpdateRequest) async throws -> SoftwareUpdateStatus {
+        try SoftwareUpdateRequest.decode(try await exchange(operation: request.operation, body: request.body))
+    }
+    func currentRoute() async -> ControllerRoute? { .wifi }
     func resetController() async throws {
         _ = try await exchange(operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
     }
@@ -305,6 +360,12 @@ actor LocalControllerClient: ControllerClient {
     func fetchChargingHabits() async throws -> ChargingHabits {
         let reply: ChargingHabitsReply = try decode(try await exchange(operation: ChargingHabitsRequest.get))
         try reply.habits.validate(); return reply.habits
+    }
+    func saveChargingAlert(vehicle: String, alert: ChargingAlert, enabled: Bool) async throws -> ChargingHabits {
+        let body = ChargingHabitsRequest.alertBody(vehicle: vehicle, alert: alert, enabled: enabled)
+        let reply: ChargingHabitsReply = try decode(try await exchange(operation: ChargingHabitsRequest.set, body: body))
+        try reply.habits.validate()
+        return reply.habits
     }
     func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits {
         let body = try ChargingHabits.body(plugInMinutes: plugInMinutes)
@@ -324,6 +385,15 @@ actor LocalControllerClient: ControllerClient {
     func activateConnection(_ mode: ControllerConnectionMode) async throws {
         guard mode == .tesla || mode == .virtual else { throw ControllerConnectionError.invalidMessage }
         _ = try await exchange(operation: "activate_connection", body: ["mode": .string(mode.rawValue)])
+    }
+    func reviewTeslaSchedules(vehicle: String) async throws -> TeslaScheduleReview {
+        return try decode(try await exchange(operation: "tesla_charge_schedules", body: ["vehicleId": .string(vehicle)]))
+    }
+    func setTeslaBackup(vehicle: String, change: TeslaBackupChange) async throws -> TeslaBackupReceipt {
+        return try decode(try await exchange(operation: change.operation, body: change.body(vehicle: vehicle)))
+    }
+    func removeTeslaSchedule(vehicle: String, confirmation: String) async throws -> TeslaScheduleRemoval {
+        return try decode(try await exchange(operation: "tesla_remove_charge_schedule", body: ["vehicleId": .string(vehicle), "confirmation": .string(confirmation)]))
     }
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
         try command.validate(value: value)
@@ -401,7 +471,8 @@ actor LocalControllerClient: ControllerClient {
         let id = UUID().uuidString.lowercased()
         var request = URLRequest(url: try ControllerAddress.url(host: controller.host, port: controller.port, path: "/v1/exchange"))
         if operation.hasPrefix("tesla_") || operation == "activate_connection" { request.timeoutInterval = 45 }
-        if operation == "find_smart_plugs" { request.timeoutInterval = 30 }
+        // A software update check waits for SPARC Admin (up to 20 seconds on the box).
+        if operation == "find_smart_plugs" || operation == "software_update_check" { request.timeoutInterval = 30 }
         request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try codec.sealRequest(operation: operation, body: body, id: id, timestamp: info.serverTime)
         let response = try codec.openResponse(try await fetch(request), expectedID: id)
@@ -479,8 +550,11 @@ actor ControllerClientRouter: ControllerClient {
     private let bluetooth: any BluetoothControllerTransport
     private let lan: any ControllerClient
     private let wifi: (any HomeWiFiTransport)?
+    private let remote: (any RemoteControllerTransport)?
     private let network: any LocalNetworkPath
     private let now: @Sendable () -> Date
+    /// How the last request reached the box, for the connection label.
+    private(set) var lastRoute: ControllerRoute?
 
     /// Which way the last requests went on the phone's current network.
     private enum Route: Equatable { case tryWiFi, wifi, bluetooth(since: Date) }
@@ -496,10 +570,12 @@ actor ControllerClientRouter: ControllerClient {
          bluetooth: any BluetoothControllerTransport,
          lan: (any ControllerClient)? = nil,
          wifi: (any HomeWiFiTransport)? = nil,
+         remote: (any RemoteControllerTransport)? = nil,
          network: (any LocalNetworkPath)? = nil,
          now: @escaping @Sendable () -> Date = { Date() }) {
         self.vault = vault
         self.bluetooth = bluetooth
+        self.remote = remote
         let lan = lan ?? LocalControllerClient(vault: vault)
         self.lan = lan
         self.wifi = wifi ?? (lan as? any HomeWiFiTransport)
@@ -516,6 +592,7 @@ actor ControllerClientRouter: ControllerClient {
             do {
                 let reply = try await wifi.exchangeWiFi(controller: controller, operation: operation, body: body)
                 route = .wifi
+                lastRoute = .wifi
                 return reply
             } catch {
                 guard let mayHaveReachedPi = Self.wifiPathFailure(error) else { throw error }
@@ -523,7 +600,27 @@ actor ControllerClientRouter: ControllerClient {
                 if mayHaveReachedPi && !Self.isRead(operation) { throw ControllerConnectionError.timeout }
             }
         }
-        return try await bluetooth.exchangeBLE(controller: controller, operation: operation, body: body)
+        // Away from home Wi-Fi: the SPARC relay when the owner turned on remote access, else Bluetooth.
+        var remoteProblem: String?
+        if let remote, controller.remoteBoxID != nil {
+            do {
+                let reply = try await remote.exchangeRemote(controller: controller, operation: operation, body: body)
+                lastRoute = .remote
+                return reply
+            } catch RemoteRelayError.notReached(let reason) {
+                remoteProblem = reason  // nothing was sent: Bluetooth may still reach it
+            } catch RemoteRelayError.lost {
+                guard Self.isRead(operation) else { throw ControllerConnectionError.timeout }
+                remoteProblem = "Your SPARC box didn't answer."
+            }
+        }
+        guard controller.bluetoothPeripheralID != nil else {
+            throw ControllerConnectionError.unavailable(remoteProblem.map { "Can't reach your SPARC box. \($0)" }
+                                                        ?? "Can't reach your SPARC box. Check that it's on.")
+        }
+        let reply = try await bluetooth.exchangeBLE(controller: controller, operation: operation, body: body)
+        lastRoute = .bluetooth
+        return reply
     }
 
     private func shouldTryWiFi(_ controller: PairedController) async -> Bool {
@@ -578,7 +675,8 @@ actor ControllerClientRouter: ControllerClient {
 
     /// Reads can be repeated safely over Bluetooth; changes are never sent twice.
     private static func isRead(_ operation: String) -> Bool {
-        operation.hasPrefix("get_") || ["ping", "status", "find_smart_plugs"].contains(operation)
+        operation.hasPrefix("get_") || ["ping", "status", "find_smart_plugs", "remote_status", "tesla_charge_schedules"].contains(operation)
+            || SoftwareUpdateRequest.reads.contains(operation)
     }
 
     func fetchSnapshot() async throws -> ChargeSnapshot {
@@ -618,6 +716,13 @@ actor ControllerClientRouter: ControllerClient {
         }
         return try await lan.fetchRates(day: day)
     }
+    func fetchChargeForecast(fixedStartMinutes: Int?) async throws -> ControllerChargeForecast {
+        if let controller = try bluetoothController() {
+            let body: [String: WireValue] = fixedStartMinutes.map { ["fixedStartMinutes": .number(Double($0))] } ?? [:]
+            return try decode(try await exchangeNearby(controller: controller, operation: "get_charge_forecast", body: body))
+        }
+        return try await lan.fetchChargeForecast(fixedStartMinutes: fixedStartMinutes)
+    }
     func fetchHistory(cursor: Int?) async throws -> ControllerHistoryPage {
         if let controller = try bluetoothController() {
             var body: [String: WireValue] = ["limit": .number(4)]
@@ -654,8 +759,10 @@ actor ControllerClientRouter: ControllerClient {
         return try await lan.commandReply(command)
     }
     func usesSlowLink() async -> Bool {
-        guard (try? bluetoothController()) != nil else { return false }
+        // Only Bluetooth is slow; a Wi-Fi-only pairing with remote access is never on it.
+        guard let controller = try? bluetoothController(), controller.bluetoothPeripheralID != nil else { return false }
         if case .wifi = route { return false }
+        if lastRoute == .remote { return false }
         return true
     }
 
@@ -733,12 +840,12 @@ actor ControllerClientRouter: ControllerClient {
         else { try await lan.forgetThisPhone() }
     }
     func resetController() async throws {
-        if let controller = try bluetoothController() {
+        if let controller = try nearbyController() {
             _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.reset, body: ControllerAccountRequest.resetBody)
         } else { try await lan.resetController() }
     }
     func resetControllerForNewOwner() async throws {
-        if let controller = try bluetoothController() {
+        if let controller = try nearbyController() {
             do {
                 _ = try await exchangeNearby(controller: controller, operation: ControllerAccountRequest.reset,
                                              body: ControllerAccountRequest.newOwnerBody)
@@ -749,6 +856,15 @@ actor ControllerClientRouter: ControllerClient {
         guard let controller = try bluetoothController() else { return try await lan.fetchChargingHabits() }
         let reply: ChargingHabitsReply = try decode(try await exchangeNearby(controller: controller, operation: ChargingHabitsRequest.get, body: [:]))
         try reply.habits.validate(); return reply.habits
+    }
+    func saveChargingAlert(vehicle: String, alert: ChargingAlert, enabled: Bool) async throws -> ChargingHabits {
+        guard let controller = try bluetoothController() else {
+            return try await lan.saveChargingAlert(vehicle: vehicle, alert: alert, enabled: enabled)
+        }
+        let body = ChargingHabitsRequest.alertBody(vehicle: vehicle, alert: alert, enabled: enabled)
+        let reply: ChargingHabitsReply = try decode(try await exchangeNearby(controller: controller, operation: ChargingHabitsRequest.set, body: body))
+        try reply.habits.validate()
+        return reply.habits
     }
     func saveChargingHabits(plugInMinutes: Int?) async throws -> ChargingHabits {
         guard let controller = try bluetoothController() else { return try await lan.saveChargingHabits(plugInMinutes: plugInMinutes) }
@@ -776,6 +892,25 @@ actor ControllerClientRouter: ControllerClient {
             _ = try await exchangeNearby(controller: controller, operation: "activate_connection", body: ["mode": .string(mode.rawValue)])
         } else { try await lan.activateConnection(mode) }
     }
+    func reviewTeslaSchedules(vehicle: String) async throws -> TeslaScheduleReview {
+        if let controller = try bluetoothController() {
+            return try decode(try await exchangeNearby(controller: controller, operation: "tesla_charge_schedules", body: ["vehicleId": .string(vehicle)]))
+        }
+        return try await lan.reviewTeslaSchedules(vehicle: vehicle)
+    }
+    func setTeslaBackup(vehicle: String, change: TeslaBackupChange) async throws -> TeslaBackupReceipt {
+        if let controller = try bluetoothController() {
+            return try decode(try await exchangeNearby(controller: controller, operation: change.operation,
+                                                       body: change.body(vehicle: vehicle)))
+        }
+        return try await lan.setTeslaBackup(vehicle: vehicle, change: change)
+    }
+    func removeTeslaSchedule(vehicle: String, confirmation: String) async throws -> TeslaScheduleRemoval {
+        if let controller = try bluetoothController() {
+            return try decode(try await exchangeNearby(controller: controller, operation: "tesla_remove_charge_schedule", body: ["vehicleId": .string(vehicle), "confirmation": .string(confirmation)]))
+        }
+        return try await lan.removeTeslaSchedule(vehicle: vehicle, confirmation: confirmation)
+    }
     func teslaCommand(_ command: TeslaChargeCommand, value: Int?) async throws {
         try command.validate(value: value)
         if let controller = try bluetoothController() {
@@ -786,12 +921,58 @@ actor ControllerClientRouter: ControllerClient {
         } else { try await lan.teslaCommand(command, value: value) }
     }
 
+    func remoteStatus() async throws -> RemoteLinkStatus {
+        if let controller = try bluetoothController() {
+            return try RemoteAccessRequest.decode(try await exchangeNearby(controller: controller, operation: RemoteAccessRequest.status, body: [:]))
+        }
+        return try await lan.remoteStatus()
+    }
+    /// Linking needs the box nearby (Wi-Fi or Bluetooth); the box refuses it over the relay.
+    func remoteLink(config: CloudConfig, code: String) async throws -> RemoteLinkStatus {
+        let body = RemoteAccessRequest.linkBody(config: config, code: code)
+        if let controller = try nearbyController() {
+            return try RemoteAccessRequest.decode(try await exchangeNearby(controller: controller, operation: RemoteAccessRequest.link, body: body))
+        }
+        return try await lan.remoteLink(config: config, code: code)
+    }
+    func remoteUnlink() async throws -> RemoteLinkStatus {
+        if let controller = try bluetoothController() {
+            return try RemoteAccessRequest.decode(try await exchangeNearby(controller: controller, operation: RemoteAccessRequest.unlink, body: [:]))
+        }
+        return try await lan.remoteUnlink()
+    }
+    func softwareUpdate(_ request: SoftwareUpdateRequest) async throws -> SoftwareUpdateStatus {
+        if let controller = try bluetoothController() {
+            return try SoftwareUpdateRequest.decode(try await exchangeNearby(controller: controller, operation: request.operation, body: request.body))
+        }
+        return try await lan.softwareUpdate(request)
+    }
+    func currentRoute() async -> ControllerRoute? {
+        guard (try? bluetoothController()) != nil else { return await lan.currentRoute() }
+        return lastRoute
+    }
+
+    /// The saved box when this router carries its requests (Bluetooth pairings, and any box with remote
+    /// access on); nil for an old Wi-Fi-only pairing, which the LAN client handles as before.
     private func bluetoothController() throws -> PairedController? {
         guard let controller = try vault.load() else { throw ControllerConnectionError.notPaired }
-        guard let identifier = controller.bluetoothPeripheralID else { return nil }
-        guard UUID(uuidString: identifier) != nil, UUID(uuidString: controller.deviceID) != nil else {
+        if let identifier = controller.bluetoothPeripheralID {
+            guard UUID(uuidString: identifier) != nil, UUID(uuidString: controller.deviceID) != nil else {
+                throw ControllerConnectionError.invalidMessage
+            }
+            return controller
+        }
+        guard let box = controller.remoteBoxID, remote != nil else { return nil }
+        guard UUID(uuidString: box) != nil, UUID(uuidString: controller.deviceID) != nil else {
             throw ControllerConnectionError.invalidMessage
         }
+        return controller
+    }
+    /// For what the box does only for a phone nearby (reset, linking): Wi-Fi or Bluetooth, never the relay, which
+    /// the box refuses for these. A Wi-Fi-only pairing stays with the LAN client as before remote access.
+    private func nearbyController() throws -> PairedController? {
+        guard var controller = try bluetoothController(), controller.bluetoothPeripheralID != nil else { return nil }
+        controller.remoteBoxID = nil
         return controller
     }
     private func decode<T: Decodable>(_ body: [String: WireValue]) throws -> T {

@@ -69,6 +69,9 @@ struct ChargingHabits: Codable, Equatable, Sendable {
         var unpluggedAt: Date?
     }
 
+    var alerts: ChargingAlertSettings?
+    var insights: ChargingInsights?
+    var vehicleId: String? = nil
     var answer: Answer?
     var usual: Usuals
     var plugIns: [PlugIn]
@@ -91,6 +94,7 @@ struct ChargingHabits: Codable, Equatable, Sendable {
             + plugIns.map(\.minutes)
         guard minutes.allSatisfy({ (0..<1440).contains($0) }), plugIns.count <= 120 else { throw SnapshotError.invalid }
         try question?.validate()
+        try insights?.validate()
     }
 
     /// The setup answer the Pi stores: minutes after midnight in Chicago, or nil to forget it.
@@ -113,6 +117,78 @@ struct ChargingHabitsReply: Codable, Sendable {
 }
 
 enum ChargingHabitsRequest {
+    static func alertBody(vehicle: String, alert: ChargingAlert, enabled: Bool) -> [String: WireValue] {
+        ["vehicleId": .string(vehicle), "alert": .string(alert.rawValue), "enabled": .bool(enabled)]
+    }
+
     static let get = "get_charging_habits", set = "set_charging_habits", answer = "answer_charging_question"
     static let updateMessage = "Update your SPARC box's software so it can learn when you usually plug in."
+}
+
+enum ChargingAlert: String, CaseIterable, Sendable {
+    case advice, daily, weekly
+}
+
+struct ChargingAlertSettings: Codable, Equatable, Sendable {
+    var version: Int
+    var advice, daily, weekly, linked: Bool
+
+    func isEnabled(_ alert: ChargingAlert) -> Bool {
+        switch alert {
+        case .advice: advice
+        case .daily: daily
+        case .weekly: weekly
+        }
+    }
+}
+
+struct ChargingInsights: Codable, Equatable, Sendable {
+    struct Summary: Codable, Equatable, Sendable {
+        var energyKWh: Double
+        var costUSD: Double?
+        var savedUSD: Double?
+    }
+
+    struct Estimate: Codable, Equatable, Sendable {
+        var tomorrowPercent: Int
+        var dailyPercent: Double
+        var budgetPercent: Int
+        var weeklyKWh: Double?
+    }
+
+    struct Advice: Codable, Equatable, Sendable {
+        var lowCents, usualCents: Double
+        var batteryPercent, reservePercent: Int
+        var canSkip: Bool
+        var observedAt: Date
+    }
+
+    var asOf: Date
+    var days: Int
+    var learned: Estimate?
+    var advice: Advice?
+    var weekly: Summary?
+    var daily: Summary?
+
+    func validate() throws {
+        guard (0...90).contains(days) else { throw SnapshotError.invalid }
+        if let learned {
+            guard days >= 14, (0...100).contains(learned.tomorrowPercent),
+                  (0...100).contains(learned.dailyPercent), learned.budgetPercent >= learned.tomorrowPercent
+            else { throw SnapshotError.invalid }
+        }
+        if let advice {
+            guard let learned, (0...100).contains(advice.batteryPercent), advice.lowCents > advice.usualCents,
+                  (20...100).contains(advice.reservePercent),
+                  advice.canSkip == (advice.batteryPercent - advice.reservePercent >= learned.budgetPercent)
+            else { throw SnapshotError.invalid }
+        }
+    }
+
+    func currentAdvice(at now: Date, battery: Int?) -> Advice? {
+        guard let advice, advice.batteryPercent == battery,
+              (0...1800).contains(now.timeIntervalSince(advice.observedAt)),
+              ComEdDeliveryClass.day(now) == ComEdDeliveryClass.day(asOf) else { return nil }
+        return advice
+    }
 }

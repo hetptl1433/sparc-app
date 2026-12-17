@@ -782,6 +782,7 @@ private struct BluetoothRune: Shape {
 
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var updates: SoftwareUpdates
     @AppStorage("sparc.settings.showsDeveloper.v1") private var showsDeveloper = false
     @State private var versionTaps = 0
     @AppStorage(SavingsComparison.storageKey) private var savingsComparison: SavingsComparison = .fixedPlan
@@ -809,6 +810,12 @@ struct SettingsView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .newBoxSetup(isPresented: $showNewBox, store: store, manager: provisioning)
+        .task(id: store.activeCarProfileID) {
+            if store.activeConnectionMode == .tesla, store.chargingHabits == nil || store.chargingHabitsMessage != nil {
+                await store.refreshChargingHabits()
+            }
+        }
+        .task(id: store.isControllerConnected) { if store.isControllerConnected { await updates.refreshIfNeeded() } }
     }
 
     // MARK: Pieces
@@ -854,7 +861,11 @@ struct SettingsView: View {
                 BoxAvatar(name: store.boxName, size: 52)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(store.boxName).sparcFont(18, weight: .bold).tracking(-0.2)
-                    Text("Name · Disconnect · Reset").sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+                    if let update = updates.status, update.needsAttention {
+                        Text(SoftwareUpdateWording.title(update)).sparcFont(12.5, weight: .semibold).foregroundStyle(SPARCTheme.spark)
+                    } else {
+                        Text("Name · Disconnect · Reset").sparcFont(12.5).foregroundStyle(SPARCTheme.muted)
+                    }
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold))
@@ -868,6 +879,7 @@ struct SettingsView: View {
         }
         .buttonStyle(SPARCPressStyle())
         .accessibilityLabel("\(store.boxName), profile")
+        .accessibilityValue(updates.status.flatMap { $0.needsAttention ? SoftwareUpdateWording.title($0) : nil } ?? "")
         .accessibilityIdentifier("settings.profile")
     }
 
@@ -1145,13 +1157,19 @@ struct SettingsView: View {
             }
             .buttonStyle(SPARCPressStyle())
             .accessibilityIdentifier("settings.history")
-            if store.profileConnectionMode != .tesla {
+            divider
+            NavigationLink { SavingsComparisonView() } label: {
+                menuRow(symbol: "chart.bar.xaxis", title: "Savings comparison", subtitle: savingsComparison.settingsSubtitle)
+            }
+            .buttonStyle(SPARCPressStyle())
+            .accessibilityIdentifier("settings.savingsComparison")
+            if store.supportsChargingInsights {
                 divider
-                NavigationLink { SavingsComparisonView() } label: {
-                    menuRow(symbol: "chart.bar.xaxis", title: "Savings comparison", subtitle: savingsComparison.settingsSubtitle)
+                NavigationLink { PersonalChargingView() } label: {
+                    menuRow(symbol: "bell", title: "Charging insights", subtitle: "Personalized advice and notifications")
                 }
                 .buttonStyle(SPARCPressStyle())
-                .accessibilityIdentifier("settings.savingsComparison")
+                .accessibilityIdentifier("settings.chargingInsights")
             }
         }
         .sparcSurface(radius: 22)
@@ -1621,7 +1639,7 @@ private struct ProfileSettingsView: View {
 
             label("Name of your SPARC box")
             nameCard
-            footnote("Every phone paired with your box, and the box's own screen, show this name. Leave it empty to go back to SPARC. There's no account to sign in to: a phone pairs with your box's pairing code.")
+            footnote("Every phone paired with your box, and the box's own screen, show this name. Leave it empty to go back to SPARC. A phone pairs with your box's pairing code.")
 
             if paired {
                 label("This iPhone")
@@ -1642,6 +1660,7 @@ private struct ProfileSettingsView: View {
                 footnote("Like logging out. Your SPARC box and its schedule aren't changed.")
 
                 label("SPARC box")
+                SoftwareUpdateRow().padding(.bottom, 12)
                 Button { actionError = nil; confirmReset = true } label: {
                     row(symbol: "arrow.counterclockwise", title: "Reset SPARC",
                         subtitle: "Erase its settings and start fresh", busy: store.pendingAccountAction == .reset)

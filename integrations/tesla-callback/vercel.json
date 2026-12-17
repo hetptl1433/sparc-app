@@ -2,7 +2,10 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "rewrites": [
-    {"source": "/auth/tesla/callback", "destination": "/api/tesla-callback"}
+    {"source": "/auth/tesla/callback", "destination": "/api/tesla-callback"},
+    {"source": "/sparc/admin", "destination": "/api/admin"},
+    {"source": "/sparc/admin/analytics", "destination": "/api/analytics"},
+    {"source": "/sparc/admin/:route*", "destination": "/api/admin?route=:route*"}
   ],
   "headers": [
     {"source": "/(.*)", "headers": [

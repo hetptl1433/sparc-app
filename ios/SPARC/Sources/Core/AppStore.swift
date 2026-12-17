@@ -44,7 +44,14 @@ final class AppStore: ObservableObject {
     /// The box in use said it was reset for a new owner (from another phone) and no longer knows this iPhone.
     /// The app then forgets it, like the phone that reset it.
     @Published private(set) var boxGivenAway: String?
-    @Published private(set) var connections: ControllerConnections?
+    @Published private(set) var connections: ControllerConnections? {
+        didSet {
+            guard oldValue?.tesla.vehicleId != connections?.tesla.vehicleId else { return }
+            chargingHabits = nil
+            chargingHabitsMessage = nil
+            restoreNightNotes()
+        }
+    }
     @Published private(set) var connectionsIsStale = true
     @Published private(set) var teslaAuthorizationInProgress = false
     @Published private(set) var teslaCommandMessage: String?
@@ -75,6 +82,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var completedUserRefreshSequence = 0
     @Published private(set) var userRefreshMessage: String?
     @Published private(set) var isReconnecting = false
+    /// How the box was last reached; `.remote` means through the SPARC relay.
+    @Published var route: ControllerRoute?
     @Published private(set) var connectionMessage: String?
     @Published var errorMessage: String?
 
@@ -121,6 +130,95 @@ final class AppStore: ObservableObject {
         guard owner == controllerID(), requestRevision == revision, !isDemo else { throw ControllerConnectionError.cancelled }
         return page
     }
+    var forecastFixedStartMinutes: Int? {
+        get { defaults.object(forKey: "sparc.forecastFixedStart." + activeCarProfileID) as? Int }
+        set { defaults.set(newValue, forKey: "sparc.forecastFixedStart." + activeCarProfileID) }
+    }
+
+    func chargeForecast() async throws -> ControllerChargeForecast {
+        let profile = activeCarProfileID, requestRevision = revision
+        guard hasPairedController else { throw ControllerConnectionError.notPaired }
+        let forecast = try await client.fetchChargeForecast(fixedStartMinutes: forecastFixedStartMinutes)
+        try forecast.validate()
+        guard profile == activeCarProfileID, requestRevision == revision, !isDemo else {
+            throw ControllerConnectionError.cancelled
+        }
+        return forecast
+    }
+
+    // MARK: Nights (Savings)
+
+    /// ComEd prices and plug-ins kept on this iPhone for the box's nights; the Pi only keeps eight days of prices.
+    @Published private(set) var nightNotes = ChargingNightNotes()
+    @Published private(set) var nightPrices: [Date: Double] = [:]
+    @Published private(set) var loadingNightPrices = false
+    private var nightNotesKey: String {
+        "sparc.nightNotes.v2." + historyOwnerID + "." + (connections?.tesla.vehicleId ?? "unselected")
+    }
+
+    /// The Tesla's charging nights, newest first.
+    var chargingNights: [ChargingNight] {
+        ChargingNight.build(selectedTeslaHistory?.sessions ?? [], plugIns: nightPlugIns)
+    }
+    /// The oldest fetched evening may span two pages. Never price a fragment as a whole night.
+    var completeSavingsPages: [ChargingNight] {
+        let nights = chargingNights
+        return selectedTeslaHistory?.nextCursor == nil ? nights : Array(nights.dropLast())
+    }
+    private var nightPlugIns: [ChargingHabits.PlugIn] {
+        guard let vehicle = historyTeslaID, vehicle == connections?.tesla.vehicleId else { return [] }
+        var notes = nightNotes
+        if chargingHabits?.vehicleId == vehicle { notes.add(chargingHabits?.plugIns ?? []) }
+        return notes.plugIns
+    }
+
+    private func restoreNightNotes() {
+        var notes = isDemo ? nil : defaults.data(forKey: nightNotesKey).flatMap { try? JSONDecoder().decode(ChargingNightNotes.self, from: $0) }
+        notes?.trim(now: now())
+        nightNotes = notes ?? ChargingNightNotes()
+        nightPrices = nightNotes.priceMap
+    }
+    private func saveNightNotes(_ notes: ChargingNightNotes) {
+        guard notes != nightNotes else { return }
+        nightNotes = notes
+        nightPrices = notes.priceMap
+        if let data = try? JSONEncoder().encode(notes) { defaults.set(data, forKey: nightNotesKey) }
+    }
+    private func notePlugIns(_ plugIns: [ChargingHabits.PlugIn]) {
+        var notes = nightNotes
+        notes.add(plugIns)
+        saveNightNotes(notes)
+    }
+
+    /// Reads the prices of these nights' days that the Pi still has (today and the seven days before) and this
+    /// iPhone doesn't. Over Bluetooth only when `evenIfSlow` (a night the owner opened).
+    func loadNightPrices(_ nights: [ChargingNight], evenIfSlow: Bool = false) async {
+        guard !isDemo, !loadingNightPrices else { return }
+        if !evenIfSlow, await client.usesSlowLink() { return }
+        let today = ComEdDeliveryClass.day(now())
+        let oldest = ComEdDeliveryClass.day(now().addingTimeInterval(-7 * 86_400))
+        let days = Set(nights.flatMap(\.priceDays))
+            .filter { $0 >= oldest && $0 <= today && !nightNotes.settledDays.contains($0) }
+            .sorted(by: >)
+        guard !days.isEmpty else { return }
+        loadingNightPrices = true
+        defer { loadingNightPrices = false }
+        let owner = nightNotesKey
+        var notes = nightNotes
+        for day in days {
+            do {
+                let page = try await client.fetchRates(day: day)
+                try page.validate(requestedDay: day)
+                notes.add(page, today: today)
+            } catch {
+                // An older Pi has no rate history; anything else is tried again next time.
+                break
+            }
+        }
+        guard owner == nightNotesKey, !isDemo else { return }
+        notes.add(nightNotes.plugIns)
+        saveNightNotes(notes)
+    }
 
     lazy var sleepCalendar = AppleSleepCalendar(defaults: defaults)
     var calendarControllerID: String? { controllerID() }
@@ -136,7 +234,7 @@ final class AppStore: ObservableObject {
         try await readCanonicalState(expectedRevision: expectedRevision)
         guard owner == controllerID(), revision == expectedRevision else { throw ControllerConnectionError.cancelled }
     }
-    private let client: any ControllerClient
+    let client: any ControllerClient
     private let defaults: UserDefaults
     private let now: () -> Date
     private let controllerID: () -> String?
@@ -197,38 +295,31 @@ final class AppStore: ObservableObject {
         self.controllerNameProvider = controllerNameProvider
         self.historyOwnerID = controllerID() ?? "local"
         self.selectedCarProfile = defaults.string(forKey: "sparc.carProfile.v1." + (controllerID() ?? "local"))
-        #if DEBUG
-        let testing = arguments.contains("--uitesting")
-        #else
-        let testing = false
-        #endif
-        self.allowsInterfaceFixtures = testing
-        let demo = testing
-        if !testing { defaults.set(false, forKey: "sparc.demoMode") }
-        self.isDemo = demo
-        let virtual = demo && !testing && defaults.object(forKey: demoVirtualCarKey) != nil
-            ? defaults.bool(forKey: demoVirtualCarKey) : true
-        self.virtualCarEnabled = virtual
-        var settings = ControllerSettings(weekly: .default, today: nil)
-        if !testing, let data = defaults.data(forKey: demoSettingsKey),
-           let saved = try? JSONDecoder().decode(ControllerSettings.self, from: data),
-           (try? saved.weekly.validate()) != nil {
-            settings = saved
-        }
-        self.weekly = demo ? settings.weekly : .default
-        self.today = demo && settings.today.map({ (try? $0.validate(now: now())) != nil }) == true
-            ? settings.today : nil
-        self.snapshot = demo ? .demo(now: now()) : .disconnected(now: now())
-        self.records = demo && virtual ? ChargingRecord.demo(now: now()) : []
         self.controllerName = controllerNameProvider()
-        // A saved Pi is being reached from the first frame; there is nothing for the owner to tap.
-        self.isReconnecting = !demo && controllerID() != nil
-        if demo {
-            if testing, let index = arguments.firstIndex(of: "--state"), arguments.indices.contains(index + 1) {
+        self.virtualCarEnabled = true
+        self.weekly = .default
+        self.today = nil
+        #if DEBUG
+        if arguments.contains("--uitesting") {
+            // Each demo launch starts with a fresh routine. Only setDemoMode restores saved edits.
+            self.allowsInterfaceFixtures = true
+            self.isDemo = true
+            self.snapshot = .demo(now: now())
+            self.records = ChargingRecord.demo(now: now())
+            if let index = arguments.firstIndex(of: "--state"), arguments.indices.contains(index + 1) {
                 forcedDemoState = ChargeState(rawValue: arguments[index + 1])
             }
             applyDemoGoal()
-        } else { restoreCachedControllerData() }
+            return
+        }
+        #endif
+        self.allowsInterfaceFixtures = false
+        self.isDemo = false
+        defaults.set(false, forKey: "sparc.demoMode")
+        self.snapshot = .disconnected(now: now())
+        self.records = []
+        self.isReconnecting = controllerID() != nil
+        restoreCachedControllerData()
     }
 
     /// The Tesla being viewed is the car the Pi charges, and the Pi runs the nightly schedule on it.
@@ -237,6 +328,12 @@ final class AppStore: ObservableObject {
               profileTeslaID == connections?.tesla.vehicleId, snapshot.teslaRoutine else { return nil }
         return snapshot
     }
+    var activeTeslaPlan: ChargeSnapshot? {
+        guard isControllerConnected, !connectionsIsStale, let plan = teslaRoutineSnapshot,
+              plan.state != .offline, plan.requestedTargetPercent != nil else { return nil }
+        return plan
+    }
+
     /// The Pi charges this Tesla but doesn't run the schedule on it (older Pi software, or no Tesla reading yet):
     /// the Tesla then has no schedule screens, so the virtual car's schedule never looks like the Tesla's plan.
     var teslaChargesManually: Bool { profileConnectionMode == .tesla && activeConnectionMode == .tesla && !snapshot.teslaRoutine }
@@ -704,6 +801,24 @@ final class AppStore: ObservableObject {
         return teslaHistory
     }
 
+    /// Read past a split evening. A change of vehicle, cancellation or a stalled page stops the read.
+    func loadSavingsHistory(through first: String, refresh: Bool = false) async {
+        let profile = activeCarProfileID
+        while loadingTeslaHistory || busy {
+            guard !Task.isCancelled, activeCarProfileID == profile else { return }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        guard !Task.isCancelled, activeCarProfileID == profile, profileConnectionMode == .tesla else { return }
+        if refresh || selectedTeslaHistory == nil || teslaHistoryIsStale {
+            await refreshTeslaHistory()
+        }
+        while !Task.isCancelled, profile == activeCarProfileID, !teslaHistoryIsStale,
+              let history = selectedTeslaHistory, history.needsEarlier(through: first) {
+            await refreshTeslaHistory(loadMore: true)
+            guard selectedTeslaHistory?.nextCursor != history.nextCursor else { break }
+        }
+    }
+
     func refreshTeslaHistory(loadMore: Bool = false) async {
         guard !isDemo, !busy, !loadingTeslaHistory else { return }
         ensureHistoryOwner()
@@ -721,20 +836,34 @@ final class AppStore: ObservableObject {
             try page.validate(teslaVehicleId: vehicleId)
             guard !isDemo, revision == requestRevision, historyOwnerID == owner,
                   historyTeslaID == vehicleId else { return }
-            var combined = (loadMore || page.nextCursor != nil) ? (teslaHistory?.sessions ?? []) : []
-            for session in page.sessions {
-                if let index = combined.firstIndex(where: { $0.id == session.id }) { combined[index] = session }
-                else { combined.append(session) }
+            if let next = page.nextCursor {
+                guard !page.sessions.isEmpty, next == (cursor ?? 0) + page.sessions.count, next <= 100_000 else {
+                    throw HistoryError.invalid
+                }
             }
-            let sessions = Array(combined.sorted { $0.start > $1.start }.prefix(1000))
+            // Only reuse a cached tail if the fresh first page overlaps it. Otherwise there may be
+            // a gap after a long offline period. Never skip a page based on the cache's size alone.
+            let old = selectedTeslaHistory?.sessions ?? []
+            let ids = Set(page.sessions.map(\.id))
+            var sessions = page.sessions
+            var next = page.nextCursor
+            if loadMore {
+                sessions = old.filter { !ids.contains($0.id) } + page.sessions
+                guard next == nil || sessions.count > old.count else { throw HistoryError.invalid }
+            } else if next != nil, let last = page.sessions.last, let overlap = old.firstIndex(where: { $0.id == last.id }) {
+                sessions += old.dropFirst(overlap + 1).filter { !ids.contains($0.id) }
+                if selectedTeslaHistory?.nextCursor == nil { next = nil }
+                else { next = sessions.count }
+            }
+            sessions.sort { $0.start == $1.start ? $0.id.uuidString > $1.id.uuidString : $0.start > $1.start }
             let value = TeslaHistory(vehicleId: vehicleId, generatedAt: page.generatedAt, week: page.week,
-                                     sessions: sessions, nextCursor: page.nextCursor.map { max($0, sessions.count) })
+                                     sessions: sessions, nextCursor: next)
             if teslaHistory != value { teslaHistory = value }
             if teslaHistoryIsStale { teslaHistoryIsStale = false }
             if teslaHistoryMessage != nil { teslaHistoryMessage = nil }
             await persistControllerData()
         } catch {
-            guard !isDemo, revision == requestRevision, historyOwnerID == owner else { return }
+            guard !isDemo, revision == requestRevision, historyOwnerID == owner, historyTeslaID == vehicleId else { return }
             guard !Task.isCancelled, !ControllerRequestCancellation.contains(error) else { return }
             if !teslaHistoryIsStale { teslaHistoryIsStale = true }
             // A Pi without Tesla history rejects the car filter as an invalid page.
@@ -1134,6 +1263,40 @@ final class AppStore: ObservableObject {
     }
 
     /// Wake the Tesla, or save or forget where it lives. Sent only when the owner taps it: Tesla bills each one.
+    func reviewTeslaSchedules(vehicle: String) async throws -> TeslaScheduleReview {
+        guard canSendTeslaCommands, profileTeslaID == vehicle, !busy else {
+            throw ControllerConnectionError.unavailable("Reconnect to the active Tesla and try again.")
+        }
+        let review = try await client.reviewTeslaSchedules(vehicle: vehicle)
+        try review.validate(for: vehicle)
+        return review
+    }
+
+    func setTeslaBackup(vehicle: String, change: TeslaBackupChange) async throws {
+        guard canSendTeslaCommands, profileTeslaID == vehicle, !busy else {
+            throw ControllerConnectionError.unavailable("Reconnect to the active Tesla and review the timer.")
+        }
+        defer { Task { await refresh() } }
+        let receipt = try await client.setTeslaBackup(vehicle: vehicle, change: change)
+        try change.validate(receipt, vehicle: vehicle)
+    }
+
+    func removeTeslaSchedule(vehicle: String, item: TeslaScheduleReview.Schedule) async throws {
+        guard canSendTeslaCommands, profileTeslaID == vehicle, !busy else {
+            throw ControllerConnectionError.unavailable("Reconnect and review the schedule again.")
+        }
+        var verified = false
+        await perform {
+            let receipt = try await self.client.removeTeslaSchedule(vehicle: vehicle, confirmation: item.confirmation)
+            try receipt.validate(vehicle: vehicle, schedule: item.id)
+            verified = true
+        }
+        guard verified else {
+            throw ControllerConnectionError.unavailable(errorMessage ?? "Check Scheduled Charging in the Tesla app.")
+        }
+        await refresh()
+    }
+
     func teslaAction(_ action: TeslaAction) async {
         teslaCommandMessage = nil
         pendingTeslaAction = action
@@ -1259,15 +1422,45 @@ final class AppStore: ObservableObject {
         return question
     }
 
+    var supportsChargingInsights: Bool {
+        guard isControllerConnected, !isDemo, activeConnectionMode == .tesla,
+              profileConnectionMode == .tesla, let vehicle = chargingHabits?.vehicleId,
+              vehicle == connections?.tesla.vehicleId, vehicle == profileTeslaID,
+              chargingHabitsMessage == nil else { return false }
+        return chargingHabits?.alerts?.version == 1
+    }
+
+    private var habitsRequest = 0
+
+    func saveChargingAlert(_ alert: ChargingAlert, enabled: Bool) async {
+        guard !busy, supportsChargingInsights, let vehicle = chargingHabits?.vehicleId else { return }
+        habitsRequest += 1
+        await perform {
+            let owner = self.nightNotesKey
+            let result = try await self.client.saveChargingAlert(vehicle: vehicle, alert: alert, enabled: enabled)
+            guard owner == self.nightNotesKey, result.vehicleId == vehicle, !self.isDemo,
+                  result.alerts?.isEnabled(alert) == enabled else { throw ControllerConnectionError.cancelled }
+            self.habitsRequest += 1
+            self.chargingHabits = result
+            self.chargingHabitsMessage = nil
+        }
+    }
+
     func refreshChargingHabits() async {
         guard !isDemo else { return }
+        habitsRequest += 1
+        let request = habitsRequest
         do {
+            let owner = nightNotesKey
             let value = try await client.fetchChargingHabits()
+            guard request == habitsRequest, owner == nightNotesKey, !isDemo else { return }
+            if let vehicle = value.vehicleId, vehicle != connections?.tesla.vehicleId { return }
             if chargingHabits != value { chargingHabits = value }
+            if value.vehicleId != nil { notePlugIns(value.plugIns) }
             chargingHabitsMessage = nil
         } catch where isCancellation(error) {
         } catch {
-            chargingHabitsMessage = error.localizedDescription
+            if request == habitsRequest { chargingHabitsMessage = error.localizedDescription }
         }
     }
 
@@ -1281,7 +1474,10 @@ final class AppStore: ObservableObject {
                 local.answer = plugInMinutes.map { ChargingHabits.Answer(plugInMinutes: $0, answeredAt: self.now()) }
                 self.chargingHabits = local
             } else {
-                self.chargingHabits = try await self.client.saveChargingHabits(plugInMinutes: plugInMinutes)
+                let owner = self.nightNotesKey
+                let value = try await self.client.saveChargingHabits(plugInMinutes: plugInMinutes)
+                guard owner == self.nightNotesKey, value.vehicleId == nil || value.vehicleId == self.connections?.tesla.vehicleId else { return }
+                self.chargingHabits = value
                 self.chargingHabitsMessage = nil
             }
         }
@@ -1333,6 +1529,8 @@ final class AppStore: ObservableObject {
     func clearControllerState() {
         defaults.removeObject(forKey: historyCacheKey)
         defaults.removeObject(forKey: combinedSavingsCacheKey)
+        defaults.removeObject(forKey: nightNotesKey)
+        nightNotes = ChargingNightNotes(); nightPrices = [:]
         combinedSavings = nil; combinedSavingsIsStale = true; lastCombinedSavingsAttempt = nil
         invalidateCacheWrites()
         revision += 1; controllerName = nil; isReconnecting = false; userRefreshGeneration &+= 1
@@ -1434,6 +1632,10 @@ final class AppStore: ObservableObject {
         if controllerID() == deviceID { forgetLocalLinks() }
         for prefix in ["sparc.carProfile.v1.", "sparc.teslaKeyConfirmed.v1.", "sparc.controller.history.v1.", "sparc.combinedSavings.v1."] {
             defaults.removeObject(forKey: prefix + deviceID)
+        }
+        defaults.removeObject(forKey: "sparc.nightNotes.v1." + deviceID)
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("sparc.nightNotes.v2." + deviceID + ".") {
+            defaults.removeObject(forKey: key)
         }
         if boxGivenAway == deviceID { boxGivenAway = nil }
     }
@@ -1584,6 +1786,8 @@ final class AppStore: ObservableObject {
         controllerReachable = true; failingSince = nil
         if isReconnecting { isReconnecting = false }
         if connectionMessage != nil { connectionMessage = nil }
+        let reached = await client.currentRoute()
+        if route != reached { route = reached }
         await persistControllerData(force: busy || configurationChanged)
     }
     /// Runs one change on the Pi; false when another was already running, so nothing was sent.
@@ -1652,6 +1856,7 @@ final class AppStore: ObservableObject {
     }
     private var combinedSavingsCacheKey: String { "sparc.combinedSavings.v1." + historyOwnerID }
     private func restoreCachedControllerData() {
+        restoreNightNotes()
         if !isDemo, let data = defaults.data(forKey: combinedSavingsCacheKey), data.count <= 65536,
            let report = try? JSONDecoder().decode(CombinedSavingsReport.self, from: data),
            (try? report.validate(kind: "simulation")) != nil {
@@ -1686,7 +1891,7 @@ final class AppStore: ObservableObject {
         let cache = ControllerDataCache(generatedAt: historyUpdatedAt, week: historyWeek,
                                         sessions: historySessions, nextCursor: historyNextCursor, campaign: campaign,
                                         developer: developerState, control: control, clients: registeredClients, connections: connections,
-                                        tesla: teslaHistory, profile: profileName.map { ControllerProfile(name: $0) })
+                                        tesla: teslaHistory?.cached, profile: profileName.map { ControllerProfile(name: $0) })
         guard cache != lastPersistedCache else { return }
         if !force, let lastCacheWrite, now().timeIntervalSince(lastCacheWrite) < 30 { return }
         cacheWriteGeneration += 1

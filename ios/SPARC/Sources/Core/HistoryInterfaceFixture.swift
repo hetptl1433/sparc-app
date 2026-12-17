@@ -28,6 +28,10 @@ actor HistoryInterfaceFixture: ControllerClient {
     /// account signed in; `no-tesla`: a box without the Tesla files. Without either, no car links are sent.
     private let teslaSignedOut: Bool
     private let teslaMissing: Bool
+    /// `--tesla-options routine-limit,key-unpaired`: the Pi says the car stopped at its own lower limit; SPARC's key
+    /// isn't approved in the Tesla app yet.
+    private let routineLimit: Bool
+    private let keyUnpaired: Bool
     private var teslaHomeLabel: String?
     private var teslaLimit = 80.0
     /// `--unpriced-energy`: part of the session was charged while the Pi had no electricity prices.
@@ -37,6 +41,9 @@ actor HistoryInterfaceFixture: ControllerClient {
     /// `--charging-question routine|unusual`: the Pi asks about the Tesla's latest plug-in (with `--tesla-routine`).
     private var chargingQuestion: String?
     private var habits = HistoryInterfaceFixture.fixtureHabits
+    /// `--tesla-options update-available`: SPARC Admin offered this box SPARC 1.1.0. Without it the box predates
+    /// software updates, as the deployed boxes do.
+    private var update: (status: String, decision: String?, notify: Bool, auto: Bool, minutes: Int)?
     /// The routine as last saved, so the Plan shows what was saved.
     private var savedWeekly: WeeklySchedule?
     init(requestDelay: Duration = .zero, teslaCar: String? = nil, unpricedEnergy: Bool = false,
@@ -47,6 +54,8 @@ actor HistoryInterfaceFixture: ControllerClient {
         teslaOwnSchedule = teslaOptions.contains("own-schedule")
         teslaSignedOut = teslaOptions.contains("signed-out")
         teslaMissing = teslaOptions.contains("no-tesla")
+        routineLimit = teslaOptions.contains("routine-limit")
+        keyUnpaired = teslaOptions.contains("key-unpaired")
         self.chargingQuestion = ["routine", "unusual"].contains(chargingQuestion ?? "") ? chargingQuestion : nil
         self.teslaRoutine = teslaRoutine
         self.profileName = profileName
@@ -81,9 +90,29 @@ actor HistoryInterfaceFixture: ControllerClient {
                                                                     finalizedAt: date("2026-11-06T13:06:00Z")))
         // `--tesla-options no-campaign`: no research campaign, so the Plan shows the weekly routine.
         if teslaOptions.contains("no-campaign") { campaign.enabled = false }
+        if teslaOptions.contains("update-available") {
+            update = (status: "available", decision: nil, notify: true, auto: false, minutes: 1380)
+        }
+        if teslaOptions.contains("legacy-habits") {
+            habits.alerts = nil
+            habits.insights = nil
+        }
     }
     private func pauseForInterfaceTest() async throws {
         if requestDelay > .zero { try await Task.sleep(for: requestDelay) }
+    }
+    func fetchChargeForecast(fixedStartMinutes: Int?) async throws -> ControllerChargeForecast {
+        let firstHour = Self.now.addingTimeInterval(13 * 3600)
+        let nextHour = firstHour.addingTimeInterval(3600)
+        let midnight = nextHour.addingTimeInterval(3600)
+        let departure = midnight.addingTimeInterval(7 * 3600)
+        return ControllerChargeForecast(
+            generatedAt: firstHour, dayEnd: midnight, includesDelivery: true,
+            hours: [.init(start: firstHour, priceCents: 3.2), .init(start: nextHour, priceCents: 1.3)],
+            planUpdatedAt: firstHour, reason: "price_plan", manualState: nil, plannedCostUSD: 0.13,
+            intervals: [.init(start: nextHour, end: midnight)],
+            comparison: .init(energyKWh: 10, deadline: departure, plannedCostUSD: 0.13, fixedPriceCostUSD: 1.12,
+                              fixedStartCostUSD: 0.32, fixedStartStatus: "priced", fixedStartAt: firstHour))
     }
     func fetchSettings() async throws -> ControllerSettings {
         try await pauseForInterfaceTest()
@@ -110,7 +139,9 @@ actor HistoryInterfaceFixture: ControllerClient {
                 virtual: .init(model: .cybertruck, batteryPercent: 20, pluggedIn: true),
                 smartPlug: .init(address: nil, vehicleSource: .tesla, status: "not_configured"),
                 tesla: .init(configured: true, authorized: true, status: "connected", vehicleName: "My Tesla", error: nil,
-                             vehicleId: "1", vehicles: [vehicle], keyPairingURL: nil, commandsReady: true, keyPaired: true,
+                             vehicleId: "1", vehicles: [vehicle],
+                             keyPairingURL: keyUnpaired ? URL(string: "https://www.tesla.com/_ak/sparc.example") : nil,
+                             commandsReady: !keyUnpaired, keyPaired: !keyUnpaired,
                              chargeState: reading, permissions: .init(location: teslaExtras && !teslaLocationOff, wake: teslaExtras),
                              homeSet: teslaHomeSet,
                              home: teslaHomeSet ? .init(source: teslaHomeLabel == nil ? "car" : "address", label: teslaHomeLabel) : nil))
@@ -141,6 +172,9 @@ actor HistoryInterfaceFixture: ControllerClient {
             value.vehicleName = "My Tesla"; value.virtualCar = false; value.source = "TeslaFleetAPI"
             value.manualOnly = false; value.scheduleAvailable = true; value.targetAvailable = true
             value.telemetryStale = teslaAsleep
+            if routineLimit, teslaLimit < 90 {
+                value.routineIssue = "Your Tesla stopped at its own charge limit (\(Int(teslaLimit))%). To charge to 90%, raise the limit in the Tesla app."
+            }
             if let kind = chargingQuestion {
                 value.chargingQuestion = ChargingQuestion(id: "0123456789ab", kind: kind, pluggedInAt: Self.now.addingTimeInterval(-120),
                                                           usualMinutes: kind == "unusual" ? 1125 : 1110,
@@ -160,6 +194,14 @@ actor HistoryInterfaceFixture: ControllerClient {
         habits.answer = plugInMinutes.map { ChargingHabits.Answer(plugInMinutes: $0, answeredAt: Self.now) }
         return habits
     }
+    func saveChargingAlert(vehicle: String, alert: ChargingAlert, enabled: Bool) async throws -> ChargingHabits {
+        switch alert {
+        case .daily: habits.alerts?.daily = enabled
+        case .weekly: habits.alerts?.weekly = enabled
+        case .advice: habits.alerts?.advice = enabled
+        }
+        return habits
+    }
     func answerChargingQuestion(id: String, choice: ChargingChoice) async throws -> ChargeSnapshot? {
         try await pauseForInterfaceTest()
         chargingQuestion = nil
@@ -173,7 +215,12 @@ actor HistoryInterfaceFixture: ControllerClient {
                                   away: false, kind: kind, usualMinutes: 1125, choice: choice, choiceBy: by, keptCharging: kept,
                                   unpluggedAt: now.addingTimeInterval(-hoursAgo * 3600 + 13 * 3600))
         }
-        return ChargingHabits(answer: .init(plugInMinutes: 1110, answeredAt: now.addingTimeInterval(-14 * 86400)),
+        let insights = ChargingInsights(asOf: now, days: 17,
+            learned: .init(tomorrowPercent: 23, dailyPercent: 21, budgetPercent: 30, weeklyKWh: 110.2),
+            weekly: .init(energyKWh: 112, costUSD: 4.12, savedUSD: 5.30))
+        return ChargingHabits(alerts: .init(version: 1, advice: false, daily: false, weekly: false, linked: true),
+                              insights: insights, vehicleId: "1",
+                              answer: .init(plugInMinutes: 1110, answeredAt: now.addingTimeInterval(-14 * 86400)),
                               usual: .init(weeknight: .init(minutes: 1125, toleranceMinutes: 60, plugIns: 9, source: "learned"),
                                            weekend: .init(minutes: 1290, toleranceMinutes: 90, plugIns: 4, source: "learned")),
                               plugIns: [plugIn("aaaaaaaaaaa1", 14.7, minutes: 1122, kind: "usual", choice: "plan", by: "auto"),
@@ -268,13 +315,108 @@ actor HistoryInterfaceFixture: ControllerClient {
         teslaAtHome = teslaExtras && !teslaLocationOff ? true : nil
     }
     func fetchTeslaHistory(vehicleId: String, cursor: Int?) async throws -> ControllerHistoryPage {
-        try await fetchHistory(cursor: cursor)
+        guard teslaCar != nil else { return try await fetchHistory(cursor: cursor) }
+        try await pauseForInterfaceTest()
+        return Self.teslaPage(vehicleId: vehicleId)
+    }
+
+    /// ComEd-like supply prices: dear in the evening, cheap after midnight, below zero around 3 AM.
+    static func fixtureCents(_ hour: Date) -> Double {
+        let calendar = ComEdDeliveryClass.calendar
+        let clock = calendar.component(.hour, from: hour), day = calendar.component(.day, from: hour)
+        let base: Double = switch clock {
+        case 17...20: 6.4
+        case 21...23: 3.6
+        case 2...3: -0.4
+        case 0...5: 1.8
+        case 6...9: 4.1
+        default: 4.6
+        }
+        return ((base + Double(day % 3) * 0.3) * 10).rounded() / 10
+    }
+
+    func fetchRates(day: String) async throws -> ControllerRatePage {
+        try await pauseForInterfaceTest()
+        let calendar = ComEdDeliveryClass.calendar
+        guard let start = CampaignUpdate.date(day), let next = calendar.date(byAdding: .day, value: 1, to: start) else {
+            throw ControllerConnectionError.invalidMessage
+        }
+        var hours: [ControllerRatePage.Hour] = []
+        var at = start
+        while at < next {
+            let status = at.addingTimeInterval(3600) <= Self.now ? "settled" : at <= Self.now ? "current" : "dayAhead"
+            hours.append(.init(start: at, supplyCents: Self.fixtureCents(at), status: status))
+            at = at.addingTimeInterval(3600)
+        }
+        return ControllerRatePage(schemaVersion: 1, source: "ComEd", timezone: "America/Chicago", day: day,
+                                  generatedAt: Self.now, currentSupplyCents: Self.fixtureCents(ChargingNight.floorHour(Self.now)),
+                                  observedAt: Self.now, hours: hours)
+    }
+
+    /// Four recent nights and three older ones so every Savings preset has a distinct total.
+    private static func teslaPage(vehicleId: String) -> ControllerHistoryPage {
+        func at(_ value: String) -> Date { ISO8601DateFormatter().date(from: value)! }
+        func session(_ number: Int, _ start: String, _ end: String, kw: Double, from: Double, to: Double, reason: String) -> HistorySession {
+            let begin = at(start), finish = at(end)
+            var energy = 0.0, cost = 0.0, hour = begin
+            while hour < finish {
+                let next = min(finish, ChargingNight.floorHour(hour).addingTimeInterval(3600))
+                let kwh = next.timeIntervalSince(hour) / 3600 * kw
+                energy += kwh; cost += kwh * fixtureCents(ChargingNight.floorHour(hour)) / 100
+                hour = next
+            }
+            var value = HistorySession(id: UUID(uuidString: String(format: "00000000-0000-4000-8000-1000000000%02d", number))!,
+                                       date: begin, start: begin, departure: nil, nightDate: ComEdDeliveryClass.day(begin),
+                                       status: "complete", initialBatteryPercent: from, targetBatteryPercent: 80, batteryPercent: to,
+                                       energyKWh: (energy * 10).rounded() / 10, costUSD: (cost * 100).rounded() / 100,
+                                       baselineCostUSD: nil, savingsUSD: nil, savingsPercent: nil, costFinal: true,
+                                       simulated: false, source: "ComEd", targetReachedByDeadline: nil)
+            value.car = .tesla(vehicleId); value.vehicleName = "My Tesla"; value.end = finish; value.endReason = reason
+            value.lastObservedAt = finish; value.energySource = "vehicle_reported"
+            if let kWh = value.energyKWh {
+                value.costComparison = .init(energyKWh: kWh, fixedPriceCostUSD: kWh * 0.08413)
+            }
+            return value
+        }
+        let recent = [
+            session(1, "2026-11-06T07:00:00Z", "2026-11-06T10:15:00Z", kw: 7.2, from: 47, to: 80, reason: "limit_reached"),
+            session(2, "2026-11-05T00:31:00Z", "2026-11-05T03:40:00Z", kw: 7.2, from: 50, to: 80, reason: "limit_reached"),
+            session(3, "2026-11-04T08:00:00Z", "2026-11-04T09:40:00Z", kw: 7.2, from: 66, to: 80, reason: "limit_reached"),
+            session(4, "2026-11-04T05:00:00Z", "2026-11-04T06:20:00Z", kw: 7.2, from: 52, to: 66, reason: "stopped"),
+            session(5, "2026-11-03T08:10:00Z", "2026-11-03T11:00:00Z", kw: 7.2, from: 42, to: 80, reason: "limit_reached"),
+        ]
+        let days = (2...8).map { value -> HistoryDay in
+            let date = "2026-11-0\(value)"
+            let list = recent.filter { $0.nightDate == date }
+            return HistoryDay(date: date, energyKWh: list.reduce(0) { $0 + ($1.energyKWh ?? 0) },
+                              costUSD: list.isEmpty ? nil : list.reduce(0) { $0 + ($1.costUSD ?? 0) },
+                              baselineCostUSD: nil, savingsUSD: nil, sessionCount: list.count)
+        }
+        let week = HistoryWeek(start: "2026-11-02", end: "2026-11-09", energyKWh: recent.reduce(0) { $0 + ($1.energyKWh ?? 0) },
+                               costUSD: recent.reduce(0) { $0 + ($1.costUSD ?? 0) }, baselineCostUSD: nil, savingsUSD: nil,
+                               savingsPercent: nil, pricedSessions: recent.count, unpricedSessions: 0, provisional: false, days: days)
+        // Synthetic older plan costs are fixture data only, never used as a tariff lookup.
+        let sessions = recent + [
+            session(6, "2026-10-24T08:00:00Z", "2026-10-24T11:00:00Z", kw: 7.2, from: 50, to: 80, reason: "limit_reached"),
+            session(7, "2026-10-03T04:00:00Z", "2026-10-03T08:00:00Z", kw: 7.2, from: 40, to: 80, reason: "limit_reached"),
+            session(8, "2025-10-08T08:00:00Z", "2025-10-08T10:00:00Z", kw: 7.2, from: 60, to: 80, reason: "limit_reached"),
+        ]
+        return ControllerHistoryPage(schemaVersion: 1, generatedAt: now, timezone: "America/Chicago", costScope: "electricity_supply",
+                                     benchmark: "none", week: week, sessions: sessions, nextCursor: nil, car: .tesla(vehicleId))
     }
     func saveProfile(name: String) async throws {
         try await pauseForInterfaceTest()
         profileName = BoxName.clean(name).flatMap { $0 == BoxName.defaultName ? nil : $0 }
     }
     func forgetThisPhone() async throws { forgets += 1 }
+    /// A box with remote access, not yet turned on.
+    private var remote = RemoteLinkStatus.off
+    func remoteStatus() async throws -> RemoteLinkStatus { remote }
+    func remoteLink(config: CloudConfig, code: String) async throws -> RemoteLinkStatus {
+        remote = RemoteLinkStatus(linked: true, boxId: "9b2f8c1e-3d4a-4f6b-8a7c-1e2d3f4a5b6c", connected: true, error: nil)
+        return remote
+    }
+    func remoteUnlink() async throws -> RemoteLinkStatus { remote = .off; return remote }
     /// Like the Pi: the Tesla sign-in goes, the box is called SPARC again and the virtual car charges.
     func resetController() async throws {
         try await pauseForInterfaceTest()
@@ -285,6 +427,43 @@ actor HistoryInterfaceFixture: ControllerClient {
     func resetControllerForNewOwner() async throws {
         try await resetController()
         newOwnerResets += 1
+    }
+
+    func softwareUpdate(_ request: SoftwareUpdateRequest) async throws -> SoftwareUpdateStatus {
+        try await pauseForInterfaceTest()
+        guard var update else { throw ControllerConnectionError.unavailable(SoftwareUpdateRequest.legacyMessage) }
+        switch request {
+        case .status, .check: break
+        case .request: throw ControllerConnectionError.unavailable("That release isn't available for this SPARC box.")
+        case let .decide(_, choice):
+            switch choice {
+            case .install, .tonight: update.status = "scheduled"; update.decision = choice.rawValue
+            case .later: update.decision = "later"
+            case .decline: update.status = "upToDate"; update.decision = nil
+            }
+        case let .setAuto(enabled, minutes): update.auto = enabled; update.minutes = minutes ?? update.minutes
+        case let .setNotify(enabled): update.notify = enabled
+        }
+        self.update = update
+        let offer = update.status == "upToDate" ? "null" : """
+            {"offerId": "interface-offer-1", "releaseId": "sparc-pi-1.1.0-pi5", "version": "1.1.0", "channel": "stable",
+             "notes": ["Faster Tesla checks", "Software updates from the app"], "size": 241664,
+             "publishedAt": "2026-11-05T18:00:00Z", "expiresAt": "2027-02-05T18:00:00Z",
+             "digest": "\(String(repeating: "ab", count: 32))", "restartSeconds": 60, "status": "active",
+             "compatible": true, "reason": null, "minApp": "0.3.5"}
+            """
+        let decision = update.decision.map { #"{"decision": "\#($0)", "at": "2026-11-06T15:00:00Z", "by": "iPhone", "remindAt": null}"# } ?? "null"
+        let json = """
+            {"softwareUpdate": {"version": 1, "status": "\(update.status)",
+             "box": {"board": "pi5", "boardName": "Raspberry Pi 5",
+                     "installed": {"releaseId": "sparc-pi-1.0.0-pi5", "version": "1.0.0", "counter": 1, "channel": "stable",
+                                   "publishedAt": "2026-10-20T18:00:00Z"},
+                     "legacyCode": "cb901b6", "updaterReady": true, "previous": null},
+             "offer": \(offer), "requestable": null, "request": null, "decision": \(decision), "job": null, "lastResult": null,
+             "lastCheck": "2026-11-06T14:55:00Z", "lastCheckOk": true,
+             "auto": {"enabled": \(update.auto), "preferredMinutes": \(update.minutes)}, "notify": \(update.notify)}}
+            """
+        return try SoftwareUpdateRequest.decode(try ControllerJSON.decoder.decode([String: WireValue].self, from: Data(json.utf8)))
     }
 }
 #endif
